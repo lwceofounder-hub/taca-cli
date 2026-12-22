@@ -263,7 +263,7 @@ def test_auto_compact_triggers_when_context_heavy(tmp_path):
     assert "tools" not in agent.client.calls[1]  # summarizer runs without tools
     joined = " ".join(str(m.get("content") or "") for m in agent.messages)
     assert "Earlier work summary" in joined
-    assert agent.messages[-1]["content"] == "done after compaction"
+    assert agent.messages[-1]["content"] == "done after compaction."
 
 
 def test_auto_compact_disabled(tmp_path):
