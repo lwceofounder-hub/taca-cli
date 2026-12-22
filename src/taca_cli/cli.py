@@ -313,6 +313,9 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
                 cut = text.find("\n", len(text) - 800_000)
                 text = text[cut + 1:] if cut != -1 else text[-700_000:]
             log["text"] = text
+            # new output arrived: snap back to the newest line so the scroll
+            # bar follows the activity (End/PgDn still scroll manually)
+            log["bias"] = 0
             app.invalidate()
 
         def flush(self):
