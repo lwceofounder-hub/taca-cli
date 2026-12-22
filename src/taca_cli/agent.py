@@ -34,6 +34,17 @@ MAX_TOOL_RESULT_CHARS = 30_000
 RETRYABLE = (APIConnectionError, APITimeoutError, RateLimitError)
 
 
+def _error_trace(message: str) -> None:
+    """Development aid: record task failures/give-ups with a timestamp so
+    intermittent errors on real hardware can be diagnosed afterwards."""
+    try:
+        from datetime import datetime
+        with open(os.path.expanduser("~/.taca/error-debug.log"), "a", encoding="utf-8") as f:
+            f.write("%s %s\n" % (datetime.now().strftime("%m-%d %H:%M:%S"), message))
+    except Exception:
+        pass
+
+
 def _looks_like_server_error(text: str) -> bool:
     """Detect in-band errors some backends stream as assistant content."""
     t = (text or "").strip().lower()
@@ -357,6 +368,8 @@ class Agent:
                 text = ""
             return text, tool_calls
         self._clear_nudge()
+        _error_trace("giving up after %d attempts: %s | last parse error: %s" % (
+            MAX_RETRIES, last_exc or "bad turns", getattr(self, "_last_parse_error", None)))
         self.console.print(f"[red]Giving up after {MAX_RETRIES} attempts: {last_exc or 'bad turns'}[/red]")
         self.console.print(
             "[dim]the model server is likely mid-load or busy — ask again in a moment "

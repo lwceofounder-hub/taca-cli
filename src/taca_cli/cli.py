@@ -265,6 +265,8 @@ def run_task_chain(agent: Agent, config: TacaConfig, text: str, console=None) ->
                 break
             text = agent.pop_queued()
     except Exception as exc:
+        from .agent import _error_trace
+        _error_trace("task failed: %s: %s" % (type(exc).__name__, exc))
         console.print(f"[red]Task failed: {type(exc).__name__}: {truncate(str(exc), 300)}[/red]")
         _idle_unload(agent, config)
     if config.autosave_session:
@@ -447,7 +449,13 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
         sink_console.print(f"[cyan]{SPKR_MARKER}[/cyan] {user_input}")
 
         def run():
-            state["exit"] = run_task_chain(agent, config, text=user_input, console=sink_console) or state["exit"]
+            try:
+                state["exit"] = run_task_chain(agent, config, text=user_input, console=sink_console) or state["exit"]
+            except Exception as exc:
+                from .agent import _error_trace
+                _error_trace("worker crashed: %r" % (exc,))
+                sink_console.print(f"[red]Internal error: {type(exc).__name__}: {exc}[/red]")
+                state["exit"] = False
             state["thread"] = None
             app.invalidate()
 
