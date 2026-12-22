@@ -91,7 +91,7 @@ def save_session(agent: "Agent") -> None:
             "workspace": str(agent.workspace),
             "model": agent.model,
             "messages": agent.messages,
-            "queue": list(agent._queue),
+            "queue": [],  # queued input is session-local; never persisted
         }
         session_path(agent.workspace).write_text(
             json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
@@ -123,7 +123,7 @@ def save_session_named(agent: "Agent", name: str) -> Path:
         "workspace": str(agent.workspace),
         "model": agent.model,
         "messages": agent.messages,
-        "queue": list(agent._queue),
+        "queue": [],  # session-local
     }
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     return path
@@ -155,9 +155,7 @@ def load_session_from_path(agent: "Agent", path) -> int:
         messages = data.get("messages") or []
         if not isinstance(messages, list):
             return 0
-        agent._queue.clear()
-        for item in data.get("queue") or []:
-            agent._queue.append(str(item))
+        agent._queue.clear()  # a resumed session never resurrects queued input
         agent.messages = messages
         if isinstance(data.get("model"), str) and data["model"]:
             agent.model = data["model"]
@@ -181,8 +179,6 @@ def load_session(agent: "Agent") -> int:
         if not isinstance(messages, list):
             return 0
         agent.messages = messages
-        for item in data.get("queue") or []:
-            agent._queue.append(str(item))
         if isinstance(data.get("model"), str) and data["model"]:
             agent.model = data["model"]
         agent._repair_tool_pairs()

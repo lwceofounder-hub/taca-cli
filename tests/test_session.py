@@ -79,7 +79,9 @@ def test_load_session_missing(tmp_path, monkeypatch):
     assert agent.messages == []
 
 
-def test_queue_roundtrips(tmp_path, monkeypatch):
+def test_queue_does_not_survive_reload(tmp_path, monkeypatch):
+    """Queued input belongs to the live session: exit/clear drops it, a
+    reloaded session never resurrects it."""
     monkeypatch.setenv("TACA_HOME", str(tmp_path / "home"))
     from taca_cli.agent import load_session, save_session
 
@@ -87,10 +89,12 @@ def test_queue_roundtrips(tmp_path, monkeypatch):
     agent.ensure_system()
     agent.queue_input("pending task")
     save_session(agent)
+    assert agent._queue  # still live for the current session
 
+    # the next session resumes without the queue
     fresh = Agent(TacaConfig(), Console(), workspace=tmp_path)
     load_session(fresh)
-    assert fresh.pop_queued() == "pending task"
+    assert fresh.pop_queued() is None
 
 
 def test_clear_wipes_persisted_session(tmp_path, monkeypatch):
@@ -157,7 +161,8 @@ def test_resume_replaces_queue_and_model(tmp_path, monkeypatch):
     fresh.ensure_system()
     fresh.queue_input("stale queue item")
     load_session_from_path(fresh, named_session_path("withqueue"))
-    assert fresh.pop_queued() == "old queued thing"  # stale item was dropped
+    # queued input is session-local: a resumed snapshot never resurrects it
+    assert fresh.pop_queued() is None
     assert fresh.model == "some-other-model"
 
 

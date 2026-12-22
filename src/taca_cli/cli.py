@@ -636,7 +636,22 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
                 return []
             return super().create_margin(window_render_info, width, height)
 
-    _log_control = FormattedTextControl(
+    class _ClampedText(FormattedTextControl):
+        """cursor clamped to the line count of the content *this call*
+        produced — stale anchors must never index past rendered lines."""
+
+        def create_content(self, width, height):
+            content = super().create_content(width, height)
+            try:
+                if content.line_count <= content.cursor_position.y:
+                    content.cursor_position = Point(
+                        x=0, y=max(0, content.line_count - 1)
+                    )
+            except Exception:
+                pass
+            return content
+
+    _log_control = _ClampedText(
         text=_log_formatted, show_cursor=False, get_cursor_position=_log_cursor
     )
 
