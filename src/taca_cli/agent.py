@@ -237,6 +237,7 @@ class Agent:
         """Run one user request to completion (multi-turn tool loop)."""
         self._denied = False
         self._continuations = 0
+        self._saw_tool_turn = False
         self.busy = True
         self._started_at = time.monotonic()
         self.cancel_requested.clear()
@@ -264,7 +265,10 @@ class Agent:
                     # to continue and re-emit the call (bounded).
                     probe = text.rstrip()
                     ends = probe[-1:] if probe else ""
+                    # Only mid-task: a first turn with no tool call is just the
+                    # model asking/answering, not a swallowed tool call.
                     if (ends and ends not in (".", "!", "?", "?", ")", "]", "…", ":", ";", ",", "\n")
+                            and getattr(self, "_saw_tool_turn", False)
                             and self._continuations < 2):
                         self._continuations += 1
                         from .debuglog import dlog
@@ -283,6 +287,7 @@ class Agent:
                     "tool_calls": tool_calls,
                 })
                 self._continuations = 0
+                self._saw_tool_turn = True
                 for call in tool_calls:
                     self.messages.append({
                         "role": "tool",

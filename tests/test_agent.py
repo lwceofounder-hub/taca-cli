@@ -253,7 +253,7 @@ def test_auto_compact_triggers_when_context_heavy(tmp_path):
             _tc(0, call_id="r", name="read_file", arguments='{"path": "big.txt"}'),
         ]))],
         [FakeEvent(_delta(content="the summary text"))],   # summarizer turn
-        [FakeEvent(_delta(content="done after compaction"))],
+        [FakeEvent(_delta(content="done after compaction."))],
     ]
     agent.client = FakeClient(turns)
     agent.ensure_system()
@@ -277,7 +277,7 @@ def test_auto_compact_disabled(tmp_path):
         [FakeEvent(_delta(tool_calls=[
             _tc(0, call_id="r", name="read_file", arguments='{"path": "big.txt"}'),
         ]))],
-        [FakeEvent(_delta(content="no compact"))],
+        [FakeEvent(_delta(content="no compact."))],
     ]
     agent.client = FakeClient(turns)
     agent.ensure_system()
@@ -369,3 +369,30 @@ def test_chat_stream_drops_inband_parser_error_alongside_tool_call(tmp_path):
     for m in assistant:
         content = m.get("content") or ""
         assert "function_calls wrapper" not in str(content)
+
+def test_truncated_midtask_turn_gets_continuation_nudge(tmp_path):
+    """Mid-task turn ending mid-sentence → model is nudged to re-emit."""
+    turns = [
+        [FakeEvent(_delta(tool_calls=[
+            _tc(0, call_id="c0", name="list_dir", arguments="{}"),
+        ]))],
+        [FakeEvent(_delta(content="Retrying the file inspection with"))],
+        [FakeEvent(_delta(content="continued the inspection."))],
+    ]
+    agent = build_agent(tmp_path, turns)
+    agent.run("inspect")
+    nudged = [str(m.get("content") or "") for m in agent.client.calls[2]["messages"]
+              if "stopped mid-sentence" in str(m.get("content") or "")]
+    assert nudged
+    assert agent.messages[-1]["content"] == "continued the inspection."
+
+
+def test_first_turn_plain_answer_is_not_nudged(tmp_path):
+    turns = [
+        [FakeEvent(_delta(content="ok, done"))],
+    ]
+    agent = build_agent(tmp_path, turns)
+    agent.run("run ls")
+    assert len(agent.client.calls) == 1  # no bogus continuation
+    assert agent.messages[-1]["content"] == "ok, done"
+
