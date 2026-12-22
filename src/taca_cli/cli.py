@@ -705,14 +705,10 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
                 span = None
             data = _strip_ansi(_selection_text(start, pos)) if span else ""
             if span and data.strip():
-                if _copy_to_clipboard(data):
-                    sink_console.print(
-                        f"[green]📋 copied {len(data)} chars → clipboard[/green] "
-                        f"[dim]{truncate(data.strip().replace(chr(10), ' ⏎ '), 60)}[/dim]"
-                    )
-                else:
-                    sink_console.print("[yellow]no clipboard tool found (pbcopy/xclip/wl-copy)[/yellow]")
-                # set the highlight last: the 📋 print above would clear it
+                # copy silently — nothing goes into the log; the highlight is
+                # the feedback (⌘C/Ctrl+C from a native selection also works
+                # via Alt+M mode).
+                _copy_to_clipboard(data)
                 sel_state["hi"] = span
                 app.invalidate()
             return None
