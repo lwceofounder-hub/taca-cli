@@ -236,6 +236,7 @@ class Agent:
     def run(self, user_input: str) -> None:
         """Run one user request to completion (multi-turn tool loop)."""
         self._denied = False
+        self._continuations = 0
         self.busy = True
         self._started_at = time.monotonic()
         self.cancel_requested.clear()
