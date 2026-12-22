@@ -58,7 +58,18 @@ OpenAI-compatible API. Default model `muse-glimmer-1.5:30b-q4_K` via Ollama
   fastapi, node-ts, rust, **java** — folder named after project + git init),
   scan_errors (ruff/mypy/python-compile; tsc/cargo/go vet), run_shell, web.
 - Slash commands: /help /btw /model /models /auto /ask /continue /compact
-  /unload /clear /tools /exit (/quit alias). Prompt-embedded `?` selector.
+  /session /resume /unload /clear /tools /exit (/quit alias).
+  Prompt-embedded `?` selector.
+- **Sessions**: per-workspace autosave unchanged + named snapshots
+  (`/session <name>` → `~/.taca/sessions/named-<name>.json`), `/resume`
+  (list, then resume by number or name into the live session; refuses while
+  busy), `--resume <name>` CLI flag loads a snapshot at boot (wins over the
+  autosave). `/clear` wipes history + this workspace's autosave + all named
+  snapshots.
+- **Scroll**: the log's scroll is cursor-anchored — Window.get_vertical_scroll
+  is *never consulted* in the wrap path (this was why PgUp/PgDn did nothing);
+  `_log_cursor()` anchors the logical cursor to the last line / moves it up by
+  the PgUp/PgDn bias. On-screen retention is ~800k chars.
 
 ## Known open items / next steps
 
