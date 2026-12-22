@@ -642,7 +642,8 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
         """Log text the way it is rendered: speaker marker swapped, no ANSI."""
         t = log["text"]
         if SPKR_MARKER in t:
-            t = t.replace(SPKR_MARKER, "◉")  # stand-in for the rendered frame
+            frame = SPKR_FRAMES[int(time.monotonic() * 3) % len(SPKR_FRAMES)]
+            t = t.replace(SPKR_MARKER, frame)  # same glyph the log displays
         return _strip_ansi(t).split("\n")
 
     def _apply_selection(frags, span):
@@ -807,6 +808,14 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
         else:
             sel_state["hi"] = None
 
+    def _outside_mouse(mouse_event):
+        """A drag released over a neighbouring window (banner, caret, etc.)
+        still completes the selection."""
+        from prompt_toolkit.mouse_events import MouseEventType
+        if mouse_event.event_type == MouseEventType.MOUSE_UP and sel_state["start"] is not None:
+            _finish_selection()
+        return None
+
     def _banner_mouse(mouse_event):
         """Banner anchors a selection at the very top of the log: a drag that
         *starts* on the banner (its edge is right above the first log line)
@@ -840,6 +849,7 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
         return None
 
     _log_control.mouse_handler = _log_mouse
+
 
     log_window = Window(
         content=_log_control,
@@ -942,6 +952,18 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
         # it off for text selection/copy.
         mouse_support=Condition(lambda: app_state["mouse_on"]),
     )
+
+    # finalize drags released over the input box / caret columns
+    _input_orig_mouse = input_window.content.mouse_handler
+    def _input_mouse(mouse_event):
+        from prompt_toolkit.mouse_events import MouseEventType as _MET
+        try:
+            return _input_orig_mouse(mouse_event)
+        finally:
+            if mouse_event.event_type == _MET.MOUSE_UP and sel_state["start"] is not None:
+                _finish_selection()
+    input_window.content.mouse_handler = _input_mouse
+    caret_window.content.mouse_handler = _outside_mouse
 
     def _poke():
         while True:
