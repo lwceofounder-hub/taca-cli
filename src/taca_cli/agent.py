@@ -207,6 +207,7 @@ class Agent:
         self._approval_pending: dict | None = None
         self._decline_note: str | None = None
         self._nudge_index: int | None = None
+        self._last_parse_error: str | None = None
         self._started_at: float | None = None
         self._queue: deque[str] = deque()
         self.client = OpenAI(base_url=config.base_url, api_key=config.api_key, timeout=600)
@@ -326,7 +327,12 @@ class Agent:
             # empty turns and unparseable tool-call wrappers are worth one retry.
             if not tool_calls and (not text or _looks_like_server_error(text)):
                 reason = "empty response" if not text else "server tool-call parse error"
+                self._last_parse_error = text
                 if reason != "empty response":
+                    # the engine's tool-call parser (e.g. glimmer) rejected the
+                    # model's wrapper; give it a breath, then make the retry
+                    # non-identical so the model re-emits a proper wrapper.
+                    time.sleep(min(1 * attempt, 3))
                     self._tool_parse_nudge()
                 else:
                     # empty turns usually mean the server is mid-load/reload;
@@ -337,6 +343,15 @@ class Agent:
                 )
                 continue
             self._clear_nudge()
+            # Mixed turn: the engine's tool-call parser sometimes streams its
+            # complaint ("missing … function_calls wrapper") as content while
+            # still delivering a valid tool call. Drop the error text — keep
+            # the call and the conversation clean.
+            if tool_calls and _looks_like_server_error(text):
+                self.console.print(
+                    f"[dim]server tool-call parser note: {truncate(text, 200)}[/dim]"
+                )
+                text = ""
             return text, tool_calls
         self._clear_nudge()
         self.console.print(f"[red]Giving up after {MAX_RETRIES} attempts: {last_exc or 'bad turns'}[/red]")
@@ -352,12 +367,13 @@ class Agent:
         """Tell the model to re-emit its tool call; makes the retry non-identical."""
         if self._nudge_index is not None:
             return
+        detail = f' The server said: "{truncate(str(self._last_parse_error), 240)}"' if getattr(self, "_last_parse_error", None) else ""
         self.messages.append({
             "role": "user",
             "content": (
                 "Your previous tool call was rejected by the server (missing/malformed "
-                "call wrapper). Emit the SAME tool call again, carefully in the proper "
-                "function-call format."
+                "call wrapper)." + detail + " Emit the SAME tool call again, carefully "
+                "in the proper function-call format."
             ),
         })
         self._nudge_index = len(self.messages) - 1

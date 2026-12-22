@@ -350,3 +350,22 @@ def test_tool_error_becomes_model_visible_result(tmp_path):
     payload = json.loads(next(m for m in agent.messages if m.get("role") == "tool")["content"])
     assert "escapes the workspace" in payload["error"]
 
+
+
+def test_chat_stream_drops_inband_parser_error_alongside_tool_call(tmp_path):
+    """Server parser noise ('missing … function_calls wrapper') must not enter
+    the conversation when the turn still produced a valid tool call."""
+    turns = [[
+        FakeEvent(_delta(content="parse Glimmer call to run_shell: missing ATEM function_calls wrapper")),
+        FakeEvent(_delta(tool_calls=[_tc(0, name="run_", call_id="c1")])),
+    ], [
+        FakeEvent(_delta(content="done")),
+    ]]
+    agent = build_agent(tmp_path, turns)
+    agent.run("run echo hi")
+    # one assistant turn with a tool call; the parser complaint must not be anywhere
+    assistant = [m for m in agent.messages if m.get("role") == "assistant"]
+    assert assistant[0].get("tool_calls")
+    for m in assistant:
+        content = m.get("content") or ""
+        assert "function_calls wrapper" not in str(content)
