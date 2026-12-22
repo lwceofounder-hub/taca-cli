@@ -31,7 +31,13 @@ OpenAI-compatible API. Default model `muse-glimmer-1.5:30b-q4_K` via Ollama
   *not* the dev `.venv`.
 - **Approvals**: destructive tools ask at the prompt — options rendered with
   `❯` marker, **↑/↓ switch in the input field**, Enter commits (default Yes)
-  or type an instruction → denial carries it to the model.
+  or type an instruction → denial carries it to the model. `/auto`, `/ask`,
+  `/help`, `/tools` apply *instantly* even mid-task or mid-approval
+  (`INSTANT_SLASH`); `/auto` during a pending approval also resolves the
+  current one as Yes.
+- **Status area** (sits *above* the input box): spinner+timer while working,
+  approval menu when pending, and queued items (`queued (N) — runs after …`)
+  right above the box while something is queued.
 - **Queued input**: typing while working goes straight into the live field;
   Enter queues it (`✓ queued:`) and `run_task_chain` executes after.
 - **`/btw`**: parallel ephemeral side-question (own thread/client, never
