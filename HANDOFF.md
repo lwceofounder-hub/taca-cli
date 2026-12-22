@@ -19,11 +19,16 @@ OpenAI-compatible API. Default model `muse-glimmer-1.5:30b-q4_K` via Ollama
   height, status/input are `dont_extend_height`-pinned (and the status style is
   no longer reverse-video, which used to paint a big white box on entry),
   `›` caret column inside the box. Banner streams into the log.
-- **Installer**: `install.sh` (fetch latest from GitHub, venv, pip install,
+- **Installer**: `install.sh` (fetch latest `main` from
+  `github.com/lwceofounder-hub/taca-cli`, venv, pip install
+  `--ignore-requires-python` + `constraints/py39.txt` on Python <3.10,
   symlink `~/.local/bin/taca`; `update`/`uninstall` subcommands) — README has
-  the `curl | bash` one-liner. Works only once the repo is pushed to GitHub
-  (`github.com/AyeChanAungThwin/taca-cli` does not exist yet; local repo has
-  zero commits, branch `gh-pages`).
+  the `curl | bash` one-liner. **Verified end-to-end live** (clean install on
+  this 3.9 Mac → `taca 0.1.0` boots). Note: latest transitive deps
+  (typer ≥0.29, prompt_toolkit 3.0.53, pydantic 2.14, later anyio) need 3.10+
+  at runtime — that's what `constraints/py39.txt` pins; bump it only from a
+  proven matrix. `~/.local/bin/taca` currently points at the installed copy,
+  *not* the dev `.venv`.
 - **Approvals**: destructive tools ask at the prompt — options rendered with
   `❯` marker, **↑/↓ switch in the input field**, Enter commits (default Yes)
   or type an instruction → denial carries it to the model.
