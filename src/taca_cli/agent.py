@@ -20,6 +20,7 @@ from typing import Callable
 
 from openai import APIConnectionError, APIStatusError, APITimeoutError, OpenAI, RateLimitError
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 from rich.progress import BarColumn, Progress, SpinnerColumn, TextColumn
 from rich.prompt import Confirm
@@ -310,7 +311,7 @@ class Agent:
                 continue
             except APIStatusError as exc:
                 self._clear_nudge()
-                self.console.print(f"[red]API error {exc.status_code}: {truncate(str(exc), 500)}[/red]")
+                self.console.print(f"[red]API error {exc.status_code}: {escape(truncate(str(exc), 500))}[/red]")
                 self._api_failed = True
                 return "", []
             except Exception as exc:  # mid-stream failure (connection reset, parser, ...)
@@ -327,7 +328,7 @@ class Agent:
                     self._tool_parse_nudge()
                     continue
                 self.console.print(
-                    f"[dim]Stream interrupted ({type(exc).__name__}); retrying (attempt {attempt}/{MAX_RETRIES})...[/dim]"
+                    f"[dim]Stream interrupted ({escape(type(exc).__name__)}); retrying (attempt {attempt}/{MAX_RETRIES})...[/dim]"
                 )
                 time.sleep(min(2 * attempt, 6))
                 continue
@@ -369,7 +370,7 @@ class Agent:
         self._clear_nudge()
         _error_trace("giving up after %d attempts: %s | last parse error: %s" % (
             MAX_RETRIES, last_exc or "bad turns", getattr(self, "_last_parse_error", None)))
-        self.console.print(f"[red]Giving up after {MAX_RETRIES} attempts: {last_exc or 'bad turns'}[/red]")
+        self.console.print(f"[red]Giving up after {MAX_RETRIES} attempts: {escape(str(last_exc or 'bad turns'))}[/red]")
         self.console.print(
             "[dim]the model server is likely mid-load or busy — ask again in a moment "
             "(the message was dropped, so just retype it or press ↑ then Enter); "
@@ -413,7 +414,7 @@ class Agent:
             if content:
                 parts.append(content)
                 if not quiet:
-                    self.console.print(content, highlight=False, end="", soft_wrap=True)
+                    self.console.print(content, highlight=False, markup=False, end="", soft_wrap=True)
             for tc in getattr(delta, "tool_calls", None) or []:
                 index = tc.index if tc.index is not None else 0
                 slot = fragments.setdefault(index, {"id": "", "name": "", "arguments": ""})
@@ -442,7 +443,7 @@ class Agent:
         fn = call["function"]
         name, raw_args = fn["name"], fn["arguments"]
         spec = TOOLS_BY_NAME.get(name)
-        self.console.print(f"[bold cyan]⏺[/bold cyan] [cyan]{name}[/cyan]({self._short_args(raw_args)})")
+        self.console.print(f"[bold cyan]⏺[/bold cyan] [cyan]{escape(name)}[/cyan]({escape(self._short_args(raw_args))})")
         if spec is None:
             return json.dumps({"error": f"Unknown tool: {name}. Available: {', '.join(TOOLS_BY_NAME)}"})
         try:
@@ -489,11 +490,12 @@ class Agent:
                 preview = None
         if preview:
             self.console.print(
-                Panel(preview or "(no changes)", title=f"preview: {spec.name}", border_style="yellow")
+                Panel(escape(str(preview)) if preview else "(no changes)",
+                      title=f"preview: {spec.name}", border_style="yellow")
             )
         else:
             shown = spec.preview_arg(args) if spec.preview_arg else json.dumps(args, default=str)
-            self.console.print(f"  [yellow]{shown[:400]}[/yellow]")
+            self.console.print(f"  [yellow]{escape(str(shown)[:400])}[/yellow]")
 
         self._decline_note = None
         pending = {"answer": None, "instruction": None}
@@ -705,10 +707,10 @@ class Agent:
         lines = rendered.splitlines()
         if len(rendered) > 600:
             last = lines[-1][:180] if lines else ""
-            self.console.print(f"  [dim]⏺ {len(lines)} lines; {last}[/dim]")
+            self.console.print(f"  [dim]⏺ {len(lines)} lines; {escape(last)}[/dim]")
         else:
             for line in lines:
-                self.console.print(f"  [dim]{line[:240]}[/dim]")
+                self.console.print(f"  [dim]{escape(line[:240])}[/dim]")
 
     @staticmethod
     def _short_args(raw_args: str) -> str:

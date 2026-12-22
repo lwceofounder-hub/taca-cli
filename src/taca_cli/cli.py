@@ -217,7 +217,7 @@ def run_btw(agent: Agent, config: TacaConfig, question: str, client=None) -> Non
 
     console = agent.console
     client = client or OpenAI(base_url=config.base_url, api_key=config.api_key, timeout=180)
-    console.print(f"[cyan]⏺ btw[/cyan] {truncate(question, 120)}")
+    console.print(f"[cyan]⏺ btw[/cyan] {escape(truncate(question, 120))}")
     try:
         messages = [
             {
@@ -236,11 +236,11 @@ def run_btw(agent: Agent, config: TacaConfig, question: str, client=None) -> Non
             delta = event.choices[0].delta
             if delta is not None and delta.content:
                 parts.append(delta.content)
-                console.print(delta.content, end="", highlight=False, soft_wrap=True)
+                console.print(delta.content, end="", highlight=False, markup=False, soft_wrap=True)
         console.print()
         console.print("[dim]⏺ btw done — answer kept out of the main context[/dim]")
     except Exception as exc:
-        console.print(f"[red]btw failed: {type(exc).__name__}: {truncate(str(exc), 200)}[/red]")
+        console.print(f"[red]btw failed: {escape(type(exc).__name__)}: {escape(truncate(str(exc), 200))}[/red]")
 
 
 def run_task_chain(agent: Agent, config: TacaConfig, text: str, console=None) -> bool:
@@ -271,7 +271,7 @@ def run_task_chain(agent: Agent, config: TacaConfig, text: str, console=None) ->
     except Exception as exc:
         from .agent import _error_trace
         _error_trace("task failed: %s: %s" % (type(exc).__name__, exc))
-        console.print(f"[red]Task failed: {type(exc).__name__}: {truncate(str(exc), 300)}[/red]")
+        console.print(f"[red]Task failed: {escape(type(exc).__name__)}: {escape(truncate(str(exc), 300))}[/red]")
         _idle_unload(agent, config)
     if config.autosave_session:
         save_session(agent)
@@ -440,7 +440,7 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
                 return
             agent.queue_input(user_input)
             sink_console.print(
-                f"[cyan]{SPKR_MARKER}[/cyan] {user_input} "
+                f"[cyan]{SPKR_MARKER}[/cyan] {escape(user_input)} "
                 "[dim](queued — runs after the current task)[/dim]"
             )
             return
@@ -450,7 +450,7 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
                 app.exit()
             return
 
-        sink_console.print(f"[cyan]{SPKR_MARKER}[/cyan] {user_input}")
+        sink_console.print(f"[cyan]{SPKR_MARKER}[/cyan] {escape(user_input)}")
 
         def run():
             try:
@@ -458,7 +458,7 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
             except Exception as exc:
                 from .agent import _error_trace
                 _error_trace("worker crashed: %r" % (exc,))
-                sink_console.print(f"[red]Internal error: {type(exc).__name__}: {exc}[/red]")
+                sink_console.print(f"[red]Internal error: {escape(type(exc).__name__)}: {escape(str(exc))}[/red]")
                 state["exit"] = False
             state["thread"] = None
             app.invalidate()
@@ -1068,7 +1068,7 @@ def _handle_slash(agent: Agent, config: TacaConfig, line: str, console=None) -> 
             else:
                 count = load_session_from_path(agent, target)
                 if count <= 0:
-                    console.print(f"[red]Could not resume {_Path(target)}[/red]")
+                    console.print(f"[red]Could not resume {escape(str(target))}[/red]")
                 else:
                     console.print(
                         f"[green]Resumed '{_Path(target).stem}' — {count} messages now in "
