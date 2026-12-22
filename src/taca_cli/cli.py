@@ -706,25 +706,40 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
             app.invalidate()
             return None
         elif et == MouseEventType.MOUSE_UP and sel_state["start"] is not None:
-            start = sel_state["start"]
-            sel_state["start"] = None
-            pos = (mouse_event.position.y, mouse_event.position.x)
-            if pos != start:
-                span = tuple(sorted([start, pos]))
-            else:
-                span = None
-            data = _strip_ansi(_selection_text(start, pos)) if span else ""
-            if span and data.strip():
-                # copy silently — nothing goes into the log; the highlight is
-                # the feedback (⌘C/Ctrl+C from a native selection also works
-                # via Alt+M mode).
-                _copy_to_clipboard(data)
-                sel_state["hi"] = span
-                app.invalidate()
+            _finish_selection()
             return None
         else:
             return NotImplemented
         app.invalidate()
+        return None
+
+    def _finish_selection():
+        """Complete a drag: use the last motion position as the end, copy
+        silently, keep the region highlighted. Used for releases inside the
+        log and for releases that land in a neighbouring window."""
+        start = sel_state["start"]
+        sel_state["start"] = None
+        if start is None:
+            return
+        hi = sel_state.get("hi")
+        if not hi:
+            sel_state["hi"] = None
+            return
+        data = _strip_ansi(_selection_text(hi[0], hi[1]))
+        if data.strip():
+            # copy silently — nothing goes into the log; the highlight is
+            # the feedback (⌘C/Ctrl+C from a native selection also works
+            # via Alt+M mode).
+            _copy_to_clipboard(data)
+            sel_state["hi"] = hi
+            app.invalidate()
+
+    def _outside_mouse(mouse_event):
+        """A drag release that lands outside the log (banner, status line,
+        input box) still ends the selection here instead of dying."""
+        from prompt_toolkit.mouse_events import MouseEventType
+        if mouse_event.event_type == MouseEventType.MOUSE_UP and sel_state["start"] is not None:
+            _finish_selection()
         return None
 
     _log_control.mouse_handler = _log_mouse
@@ -734,8 +749,10 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
         wrap_lines=True,
         right_margins=[_AutoHideScrollbar(display_arrows=True)],
     )
+    _status_control = FormattedTextControl(text=status_control_text, show_cursor=False)
+    _status_control.mouse_handler = _outside_mouse
     status_window = Window(
-        content=FormattedTextControl(text=status_control_text, show_cursor=False),
+        content=_status_control,
         dont_extend_height=True,  # pinned: never grows, so no drift with log size
     )
 
@@ -804,8 +821,10 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
         )
         return ANSI(buf.getvalue() + "\n")  # one blank spacer line under the banner
 
+    _banner_control = FormattedTextControl(text=_banner_text, show_cursor=False)
+    _banner_control.mouse_handler = _outside_mouse
     top_window = Window(
-        content=FormattedTextControl(text=_banner_text, show_cursor=False),
+        content=_banner_control,
         dont_extend_height=True,
     )
 
