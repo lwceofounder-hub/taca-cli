@@ -65,7 +65,10 @@ install_taca() {
   msg "Installing taca-cli"
   local tmp
   tmp="$(mktemp -d)"
-  trap 'rm -rf "$tmp"' EXIT
+  # trap fires after $tmp's scope dies under set -u, so keep the path in a
+  # global and clean it up with a default guard.
+  TACA_TMP="$tmp"
+  trap 'rm -rf "${TACA_TMP:-}" 2>/dev/null' EXIT
 
   fetch_source "$tmp/taca-cli"
 
@@ -81,7 +84,15 @@ install_taca() {
   # pip's requires-python metadata says 3.11+, but the runtime code is
   # 3.9-compatible — ignore the metadata gate so 3.9/3.10 machines can install.
   "$INSTALL_DIR/.venv/bin/pip" install --quiet --upgrade pip
-  "$INSTALL_DIR/.venv/bin/pip" install --quiet --ignore-requires-python "$INSTALL_DIR"
+
+  local pip_args=(--quiet --ignore-requires-python)
+  # Python < 3.10: many transitive deps (typer/pydantic/prompt_toolkit/...) have
+  # dropped 3.9 at runtime; constraints/py39.txt pins the last known-good matrix.
+  if [ "$("$py" -c 'import sys; print(1 if (sys.version_info[0], sys.version_info[1]) < (3, 10) else 0)')" = "1" ]; then
+    pip_args+=(--constraint "$INSTALL_DIR/constraints/py39.txt")
+    ok "Python 3.9 detected — using proven dependency matrix (constraints/py39.txt)"
+  fi
+  "$INSTALL_DIR/.venv/bin/pip" install "${pip_args[@]}" "$INSTALL_DIR"
   ok "Package installed"
 
   mkdir -p "$BIN_DIR"
