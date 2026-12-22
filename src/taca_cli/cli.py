@@ -55,6 +55,9 @@ SLASH_COMMANDS = {
 }
 # Slash commands that may block (model calls); they run in the worker too.
 WORKER_SLASH = {"/continue", "/compact"}
+# Slash commands that are safe to apply the instant they're typed, even while
+# a task runs or an approval is pending (they don't touch the conversation).
+INSTANT_SLASH = {"/auto", "/ask", "/help", "/tools"}
 
 
 class SlashCompleter(Completer):
@@ -85,6 +88,8 @@ REPL_STYLE = PromptStyle.from_dict({
     "completion-menu.meta.completion.current": "fg:#000000 bg:cyan",
     "status-idle": "fg:#808080",
     "status-busy": "fg:#ffd787",
+    "queued": "fg:#d7af87",
+    "queued-item": "fg:#b8b8b8",
     "border": "fg:#6a6a6a",
     "caret": "fg:#e5e5e5 bold",
     "approval-hint": "fg:ansiyellow",
@@ -338,8 +343,19 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False) -> None:
             return out
         if is_busy():
             frame = SPINNER_FRAMES[int(time.monotonic() * 10) % len(SPINNER_FRAMES)]
-            return [("class:status-busy", f"{frame} {agent.working_label()}")]
-        return [("class:status-idle", f"⏵ idle — model {agent.model} · /help · type freely even while working")]
+            out = [("class:status-busy", f"{frame} {agent.working_label()}")]
+        else:
+            out = [("class:status-idle", f"⏵ idle — model {agent.model} · /help · type freely even while working")]
+        # anything queued while working shows right above the input box
+        queue = list(agent._queue)
+        if queue:
+            out.append(("", "\n"))
+            out.append(("class:queued", f"queued ({len(queue)}) — runs after the current task:"))
+            for item in queue[-3:]:
+                out.append(("class:queued-item", f"\n  • {truncate(item, 96)}"))
+            if len(queue) > 3:
+                out.append(("class:queued", f"\n  … +{len(queue) - 3} more"))
+        return out
 
     # NOTE: on_accept is referenced by name; it's defined right after and
     # resolved when the accept handler first fires.
@@ -376,9 +392,22 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False) -> None:
             thread.start()
             return
         if pending is not None:
+            if cmd in INSTANT_SLASH:
+                # e.g. /auto during a pending approval must flip the mode,
+                # not be treated as the denial instruction.
+                _handle_slash(agent, config, user_input, console=sink_console)
+                if cmd == "/auto" and agent.approval == "auto":
+                    agent.resolve_approval("1")  # the current action no longer needs to ask
+                return
             agent.resolve_approval(user_input)  # empty Enter = Yes by default
             return
         if is_busy():
+            if cmd in INSTANT_SLASH:
+                # apply now (mid-task), instead of waiting in the queue
+                if _handle_slash(agent, config, user_input, console=sink_console):
+                    state["exit"] = True
+                    app.exit()
+                return
             agent.queue_input(user_input)
             sink_console.print(f"[dim]✓ queued: {user_input}[/dim]")
             return
@@ -527,10 +556,10 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False) -> None:
     )
     layout = HSplit([
         log_window,
+        status_window,  # working/approval/queued hints sit right above the box
         _box_row("╭", "╮"),
         input_row,
         _box_row("╰", "╯"),
-        status_window,
     ])
     app = Application(layout=Layout(layout), key_bindings=kb, style=REPL_STYLE, full_screen=True)
 
