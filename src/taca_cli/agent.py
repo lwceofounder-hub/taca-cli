@@ -215,6 +215,8 @@ class Agent:
         self._decline_note: str | None = None
         self._nudge_index: int | None = None
         self._last_parse_error: str | None = None
+        self._ctx_ensured = False
+        self._ctx_ensuring = False
         self._started_at: float | None = None
         self._queue: deque[str] = deque()
         self.client = OpenAI(base_url=config.base_url, api_key=config.api_key, timeout=600)
@@ -285,9 +287,51 @@ class Agent:
 
     # -- model call -----------------------------------------------------------
 
+    _ctx_target_tokens = 16384
+
+    def _ensure_context(self) -> None:
+        """Ollama serves models with a small default context (4096 tokens):
+        long turns truncate the tool-call exactly at its wrapper and taca sees
+        'missing function_calls wrapper' forever. The OpenAI-compat endpoint
+        ignores options, so resize through the native API once per load."""
+        if getattr(self, "_ctx_ensured", False) or getattr(self, "_ctx_ensuring", False):
+            return
+        self._ctx_ensuring = True
+        # run it in the background: the model may need to load, and no point
+        # blocking the task request (the server queues it anyway); tests use
+        # fake servers and must never block here.
+        threading.Thread(target=self._ensure_context_now, daemon=True).start()
+
+    def _ensure_context_now(self) -> None:
+        try:
+            base = self.config.base_url.rstrip("/")
+            if base.endswith("/v1"):
+                base = base[: -len("/v1")]
+            req = urllib.request.Request(
+                base + "/api/chat",
+                data=json.dumps({
+                    "model": self.model,
+                    "messages": [{"role": "user", "content": "ready"}],
+                    "stream": False,
+                    "options": {"num_ctx": self._ctx_target_tokens},
+                }).encode(),
+                headers={"Content-Type": "application/json"},
+            )
+            urllib.request.urlopen(req, timeout=600).read()
+            self._ctx_ensured = True
+            from .debuglog import dlog
+            dlog("agent", "server context ensured at %d tokens" % self._ctx_target_tokens)
+        except Exception as exc:
+            from .debuglog import dlog
+            dlog("agent", "context resize not supported: %r" % (exc,))
+            self._ctx_ensured = True  # non-Ollama servers: don't retry per turn
+        finally:
+            self._ctx_ensuring = False
+
     def _chat_stream(
         self, tools: list | None = OPENAI_TOOL_SPECS, quiet: bool = False
     ) -> tuple[str, list[dict]]:
+        self._ensure_context()
         kwargs: dict = {"model": self.model, "messages": self.messages, "stream": True}
         if tools:
             kwargs["tools"] = tools
@@ -663,6 +707,8 @@ class Agent:
         self.run("Continue the paused task from where it stopped.")
 
     def unload_model(self) -> None:
+        self._ctx_ensured = False
+        self._ctx_ensuring = False
         """Ask an Ollama server to release the model from RAM right away.
 
         Sends the documented unload call (keep_alive: 0) against the native API.
