@@ -686,6 +686,15 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
         elif et == MouseEventType.MOUSE_DOWN and mouse_event.button == MouseButton.LEFT:
             sel_state["hi"] = None  # click re-arms and clears any highlight
             sel_state["start"] = (mouse_event.position.y, mouse_event.position.x)
+        elif et == MouseEventType.MOUSE_MOVE and sel_state["start"] is not None:
+            # live highlight while the drag is in progress (1003h any-motion
+            # tracking is enabled by prompt_toolkit)
+            sel_state["hi"] = tuple(sorted([
+                sel_state["start"],
+                (mouse_event.position.y, mouse_event.position.x),
+            ]))
+            app.invalidate()
+            return None
         elif et == MouseEventType.MOUSE_UP and sel_state["start"] is not None:
             start = sel_state["start"]
             sel_state["start"] = None
