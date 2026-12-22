@@ -566,8 +566,18 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
         hi = sel_state.get("hi")
         if hi:
             try:
-                return _apply_selection(list(to_formatted_text(ANSI(t))), hi)
-            except Exception:
+                _frags = list(to_formatted_text(ANSI(t)))
+                result = _apply_selection(_frags, hi)
+                try:
+                    import json as _json
+                    dump = [(f[0], f[1]) for f in _frags]
+                    open(os.path.expanduser("~/.taca/frags-dump.json"), "w").write(_json.dumps({"span": hi, "frags": dump}))
+                except Exception:
+                    pass
+                _mouse_trace("apply ok frags=%d" % len(result))
+                return result
+            except Exception as exc:
+                _mouse_trace("apply FAILED %r" % (exc,))
                 pass
         return ANSI(t)
 
@@ -594,6 +604,16 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
     _log_control = FormattedTextControl(
         text=_log_formatted, show_cursor=False, get_cursor_position=_log_cursor
     )
+
+    def _force_repaint():
+        """prompt_toolkit's diff-based repaint misses style-only changes
+        (the selection highlight); clearing the previous screen forces the
+        next draw to repaint everything."""
+        try:
+            app.renderer._last_screen = None
+        except Exception:
+            pass
+        app.invalidate()
 
     sel_state = {"start": None, "hi": None, "anchor": None, "last_full": (0, 0)}
 
@@ -740,7 +760,7 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
                 sel_state["hi"] = tuple(sorted([
                     sel_state["start"],
                     (mouse_event.position.y, mouse_event.position.x)]))
-            app.invalidate()
+            _force_repaint()
             return None
         elif et == MouseEventType.MOUSE_UP and sel_state["start"] is not None:
             pos = (mouse_event.position.y, mouse_event.position.x)
@@ -783,7 +803,7 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
             # via Alt+M mode).
             _copy_to_clipboard(data)
             sel_state["hi"] = _span
-            app.invalidate()
+            _force_repaint()
         else:
             sel_state["hi"] = None
 
