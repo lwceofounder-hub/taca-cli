@@ -351,6 +351,9 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
             out = [("class:status-busy", f"{frame} {agent.working_label()}")]
         else:
             out = [("class:status-idle", f"⏵ idle — model {agent.model} · /help · type freely even while working")]
+        if sel_state.get("hi"):
+            out.append(("", "\n"))
+            out.append(("class:queued-item", "📋 selection copied to the system clipboard"))
         # anything queued while working shows right above the input box
         queue = list(agent._queue)
         if queue:
@@ -632,11 +635,11 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
             if line < y1 or line > y2:
                 return False
             if y1 == y2:
-                return x1 <= col < max(x2, x1 + 1)
+                return x1 <= col <= x2
             if line == y1:
                 return col >= x1
             if line == y2:
-                return (col < x2) if plain else True
+                return col <= x2
             return True
 
         out = []
@@ -697,9 +700,11 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
         x1 = max(0, min(x1, len(lines[y1])))
         x2 = max(0, min(x2, len(lines[y2])))
         if y1 == y2:
-            return lines[y1][x1:x2 if x2 > x1 else len(lines[y1])]
+            # inclusive end: the character under the release cell is kept,
+            # and releasing past the end of a line keeps the last character
+            return lines[y1][x1:x2 + 1]
         mid = lines[y1 + 1:y2]
-        tail = lines[y2][:x2] if (x2 and y2 < len(lines)) else lines[y2]
+        tail = lines[y2][:x2 + 1]
         return "\n".join([lines[y1][x1:], *mid, tail])
 
     def _log_mouse(mouse_event):
@@ -714,10 +719,12 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
         elif et == MouseEventType.SCROLL_DOWN:
             log["bias"] = max(0, log["bias"] - 5)
         elif et == MouseEventType.MOUSE_DOWN and mouse_event.button == MouseButton.LEFT:
-            sel_state["hi"] = None   # click re-arms and clears any highlight
             sel_state["anchor"] = None
             sel_state["start"] = (mouse_event.position.y, mouse_event.position.x)
         elif et == MouseEventType.MOUSE_MOVE and sel_state["start"] is not None:
+            if sel_state["start"] == (mouse_event.position.y, mouse_event.position.x):
+                return None  # pointer hasn't left the press cell yet
+            sel_state["hi"] = None   # highlight clears when a new drag moves
             # Blank cells (empty lines, padding) have no position data and
             # arrive as a fake (0,0) — ignore them so the highlight can't
             # collapse while sweeping across empty area.
