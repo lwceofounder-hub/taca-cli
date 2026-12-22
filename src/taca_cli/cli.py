@@ -594,6 +594,21 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
 
     sel_state = {"start": None, "hi": None, "anchor": None, "last_full": (0, 0)}
 
+    def _mouse_trace(event_label, mouse_event=None):
+        """Development aid: append every mouse event we receive to
+        ~/.taca/mouse-debug.log so a failing drag on real hardware can be
+        diagnosed from the actual event stream."""
+        try:
+            with open(os.path.expanduser("~/.taca/mouse-debug.log"), "a", encoding="utf-8") as f:
+                if mouse_event is not None:
+                    f.write("%s %s btn=%s pos=(%d,%d)\n" % (
+                        event_label, mouse_event.event_type.name,
+                        mouse_event.button, mouse_event.position.x, mouse_event.position.y))
+                else:
+                    f.write(event_label + "\n")
+        except Exception:
+            pass
+
     def _strip_ansi(text: str) -> str:
         import re as _re
         return _re.sub(
@@ -692,6 +707,7 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
         the clipboard. Capturing the mouse also stops the terminal from
         scrolling its own scrollback above the pinned banner."""
         from prompt_toolkit.mouse_events import MouseEventType, MouseButton
+        _mouse_trace("log", mouse_event)
         et = mouse_event.event_type
         if et == MouseEventType.SCROLL_UP:
             log["bias"] += 5
@@ -743,6 +759,7 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
             sel_state["hi"] = None
             return
         data = _selection_text(_span[0], _span[1])
+        _mouse_trace("finish len=%d" % len(data))
         if data.strip():
             # copy silently — nothing goes into the log; the highlight is
             # the feedback (⌘C/Ctrl+C from a native selection also works
@@ -758,6 +775,7 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
         *starts* on the banner (its edge is right above the first log line)
         still selects from the first character down into the log."""
         from prompt_toolkit.mouse_events import MouseEventType, MouseButton
+        _mouse_trace("banner", mouse_event)
         et = mouse_event.event_type
         if et == MouseEventType.MOUSE_DOWN and mouse_event.button == MouseButton.LEFT:
             sel_state["hi"] = None
@@ -771,6 +789,7 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
         """Status line anchors a selection at the very end of the log, so a
         drag that *starts* below the last line reaches the full stop."""
         from prompt_toolkit.mouse_events import MouseEventType, MouseButton
+        _mouse_trace("status", mouse_event)
         et = mouse_event.event_type
         if et == MouseEventType.MOUSE_DOWN and mouse_event.button == MouseButton.LEFT:
             sel_state["hi"] = None
