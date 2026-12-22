@@ -33,6 +33,10 @@ class TacaConfig:
     unload_on_exit: bool = True  # release the model from Ollama RAM when the CLI exits
     unload_on_idle: bool = False  # also release after every completed response
     debug_log: bool = True  # per-run diagnostic file in ~/.taca/logs/ — disable when done testing
+    num_ctx: int = 4096  # Ollama context window (tokens) — RAM vs long-task length tradeoff
+    context_output_headroom_tokens: int = 640  # reserved for generation within num_ctx
+    tool_result_history_chars: int = 4_000  # tool results in history get compressed to this
+    keep_alive_seconds: int = 300  # unload after this many idle seconds (0 = never)
     autosave_session: bool = True  # keep the conversation per-workspace, resume next launch
 
     @classmethod

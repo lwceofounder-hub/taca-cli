@@ -220,6 +220,8 @@ class Agent:
         self._started_at: float | None = None
         self._queue: deque[str] = deque()
         self.client = OpenAI(base_url=config.base_url, api_key=config.api_key, timeout=600)
+        self._last_activity = time.monotonic()
+        self._keep_alive_watch()
 
     # -- status for the prompt toolbar -----------------------------------------
 
@@ -242,7 +244,7 @@ class Agent:
         self._started_at = time.monotonic()
         self.cancel_requested.clear()
         self.messages.append({"role": "user", "content": user_input})
-        self._trim()
+        self._enforce_budget()
         max_turns = self.config.max_turns
         cancelled = False
         try:
@@ -250,7 +252,7 @@ class Agent:
                 if self.cancel_requested.is_set():
                     cancelled = True
                     break
-                self._maybe_compact()
+                self._enforce_budget()
                 text, tool_calls = self._chat_stream()
                 if not tool_calls:
                     if not text:
@@ -312,7 +314,7 @@ class Agent:
 
     # -- model call -----------------------------------------------------------
 
-    _ctx_target_tokens = 16384
+    _ctx_target_tokens = None  # resolved from config.num_ctx per instance
 
     def _ensure_context(self) -> None:
         """Ollama serves models with a small default context (4096 tokens):
@@ -338,14 +340,14 @@ class Agent:
                     "model": self.model,
                     "messages": [{"role": "user", "content": "ready"}],
                     "stream": False,
-                    "options": {"num_ctx": self._ctx_target_tokens},
+                    "options": {"num_ctx": self.config.num_ctx},
                 }).encode(),
                 headers={"Content-Type": "application/json"},
             )
             urllib.request.urlopen(req, timeout=600).read()
             self._ctx_ensured = True
             from .debuglog import dlog
-            dlog("agent", "server context ensured at %d tokens" % self._ctx_target_tokens)
+            dlog("agent", "server context ensured at %d tokens" % self.config.num_ctx)
         except Exception as exc:
             from .debuglog import dlog
             dlog("agent", "context resize not supported: %r" % (exc,))
@@ -363,6 +365,10 @@ class Agent:
         last_exc: Exception | None = None
         self._api_failed = False
         self._clear_nudge()
+        from .debuglog import dlog
+        dlog("perf", "request prompt_len=%d chars (~%d tokens) turns=%d" % (
+            self._size(), self._size() // 4, len(self.messages)))
+        stream_start = time.monotonic()
         for attempt in range(1, MAX_RETRIES + 1):
             if self.cancel_requested.is_set():
                 self._clear_nudge()
@@ -451,6 +457,8 @@ class Agent:
                     f"[dim]Bad turn ({reason}); retrying (attempt {attempt}/{MAX_RETRIES})...[/dim]"
                 )
                 continue
+            dlog("perf", "request completed in %.2fs (attempt %d)" % (time.monotonic() - stream_start, attempt))
+            self._last_activity = time.monotonic()
             self._clear_nudge()
             # Mixed turn: the engine's tool-call parser sometimes streams its
             # complaint ("missing … function_calls wrapper") as content while
@@ -537,6 +545,21 @@ class Agent:
     def _execute_tool_call(self, call: dict) -> str:
         fn = call["function"]
         name, raw_args = fn["name"], fn["arguments"]
+        # duplicate-execution guard: the exact same call more than twice
+        # almost always means the model is looping on an error it keeps
+        # re-emitting — tell it to change approach instead of running again.
+        from collections import deque
+        key = (name, (raw_args or "").strip())
+        self._recent_calls = getattr(self, "_recent_calls", deque(maxlen=12))
+        if list(self._recent_calls).count(key) >= 2:
+            self.console.print("[yellow]skipped a repeated tool call — nudging a different approach[/yellow]")
+            from .debuglog import dlog
+            dlog("tool", "duplicate blocked: %s %s" % (name, truncate(raw_args, 120)))
+            return json.dumps({
+                "error": "This exact call already ran twice with this result. Do NOT repeat it; "
+                         "use a different tool or changed arguments.",
+            })
+        self._recent_calls.append(key)
         spec = TOOLS_BY_NAME.get(name)
         self.console.print(f"[bold cyan]⏺[/bold cyan] [cyan]{escape(name)}[/cyan]({escape(self._short_args(raw_args))})")
         if spec is None:
@@ -573,7 +596,9 @@ class Agent:
 
         rendered = json.dumps(result, indent=2, default=str)
         self._print_tool_output(rendered)
-        return truncate(rendered, MAX_TOOL_RESULT_CHARS)
+        from .debuglog import dlog
+        dlog("tool", "executed %s (%d bytes result)" % (name, len(rendered)))
+        return truncate(rendered, self.config.tool_result_history_chars)
 
     def _request_approval(self, spec, args: dict) -> str:
         """Ask at the prompt; the main thread resolves it from user input."""
@@ -645,8 +670,54 @@ class Agent:
 
     # -- context management ---------------------------------------------------
 
+    def prompt_token_budget(self) -> int:
+        """Max prompt tokens the server will accept with output headroom."""
+        headroom = max(0, int(getattr(self.config, "context_output_headroom_tokens", 640)))
+        return max(512, self.config.num_ctx - headroom)
+
+    def _token_budget_chars(self) -> int:
+        return self.prompt_token_budget() * 4
+
+    def _compress_tool_results(self) -> None:
+        """Shrink old tool results in history; keep statuses/errors/ids."""
+        cap = self.config.tool_result_history_chars
+        changed = 0
+        for m in self.messages:
+            if m.get("role") != "tool":
+                continue
+            raw = str(m.get("content") or "")
+            if len(raw) <= cap:
+                continue
+            marker = '... [+%d chars trimmed from history; full result retained in the debug log]' % (len(raw) - cap)
+            m["content"] = raw[:cap - len(marker)] + marker
+            changed += 1
+        if changed:
+            from .debuglog import dlog
+            dlog("budget", "compressed %d tool results to %d chars" % (changed, cap))
+
+    def _enforce_budget(self) -> None:
+        """Dynamic token budget: compact (summarize) then, if still over,
+        drop the oldest turns; never break a tool-call pair or touch the
+        system prompt / the current user request."""
+        budget = self._token_budget_chars()
+        size = self._size()
+        if size <= budget:
+            return
+        from .debuglog import dlog
+        dlog("budget", "prompt %d chars > %d budget — compacting" % (size, budget))
+        if self.config.auto_compact:
+            self.compact()
+        self._compress_tool_results()
+        size = self._size()
+        if size <= budget:
+            return
+        dlog("budget", "still %d chars after compaction — dropping oldest turns" % size)
+        while self._size() > budget and len(self.messages) > 3:
+            self.messages.pop(1)  # keep system prompt at index 0
+        self._repair_tool_pairs()
+
     def _trim(self) -> None:
-        budget = self.config.max_context_chars
+        budget = max(self.config.max_context_chars, self._token_budget_chars())
         while self._size() > budget and len(self.messages) > 3:
             self.messages.pop(1)  # keep system prompt at index 0
         self._repair_tool_pairs()
@@ -677,7 +748,7 @@ class Agent:
         """Auto-compaction: summarize history when it nears the context budget."""
         if not self.config.auto_compact:
             return
-        budget = self.config.max_context_chars
+        budget = self._token_budget_chars()
         if self._size() > int(budget * 0.75):
             self.compact()
 
@@ -756,6 +827,40 @@ class Agent:
             return
         self.awaiting_continue = False
         self.run("Continue the paused task from where it stopped.")
+
+    def _keep_alive_watch(self) -> None:
+        """Unload the model after config.keep_alive_seconds idle (0 = never).
+        More granular than unload-on-idle: consecutive tasks stay warm."""
+        import threading as _t
+        def watch():
+            while True:
+                time.sleep(15)
+                try:
+                    limit = self.config.keep_alive_seconds
+                    if limit <= 0 or self.busy or self._approval_pending is not None:
+                        continue
+                    if time.monotonic() - max(getattr(self, "_last_activity", time.monotonic()), 0) > limit:
+                        if self._api_model_loaded():
+                            from .debuglog import dlog
+                            dlog("idle", "unload after %d idle seconds" % limit)
+                            self.unload_model()
+                except Exception:
+                    pass
+        t = _t.Thread(target=watch, daemon=True)
+        t.start()
+
+    def _api_model_loaded(self) -> bool:
+        try:
+            base = self.config.base_url.rstrip("/")
+            if base.endswith("/v1"):
+                base = base[: -len("/v1")]
+            with urllib.request.urlopen(base + "/api/ps", timeout=5) as r:
+                for m in json.load(r).get("models", []):
+                    if str(m.get("name", "")).startswith(self.model.split(":")[0]):
+                        return True
+        except Exception:
+            return False
+        return False
 
     def unload_model(self) -> None:
         self._ctx_ensured = False

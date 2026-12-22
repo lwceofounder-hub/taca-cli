@@ -396,3 +396,20 @@ def test_first_turn_plain_answer_is_not_nudged(tmp_path):
     assert len(agent.client.calls) == 1  # no bogus continuation
     assert agent.messages[-1]["content"] == "ok, done"
 
+def test_duplicate_tool_call_is_blocked(tmp_path):
+    """The exact same call twice → the third identical attempt is refused
+    with a change-approach instruction instead of executing again."""
+    agent = build_agent(tmp_path, [])
+    call = {"function": {"name": "run_shell", "arguments": '{"command": "echo X"}'}}
+    r1 = agent._execute_tool_call(dict(call))
+    r2 = agent._execute_tool_call(dict(call))
+    r3 = agent._execute_tool_call(dict(call))
+    assert "already ran twice" not in r1
+    assert "already ran twice" not in r2
+    assert "already ran twice" in r3
+
+
+def test_token_budget_follows_num_ctx(tmp_path):
+    agent = Agent(TacaConfig(num_ctx=4096), Console(), workspace=tmp_path)
+    assert agent.prompt_token_budget() == 4096 - 640
+
