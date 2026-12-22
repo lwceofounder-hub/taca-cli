@@ -570,10 +570,7 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
     def _log_formatted():
         """Log text, with the echoed-prompt speaker marker swapped for the
         currently animating frame (the 0.4s poke invalidation drives it)."""
-        t = log["text"]
-        if SPKR_MARKER in t:
-            frame = SPKR_FRAMES[int(time.monotonic() * 3) % len(SPKR_FRAMES)]
-            t = t.replace(SPKR_MARKER, frame)
+        t = _render_text()
         if not t:
             return ""
         hi = sel_state.get("hi")
@@ -594,17 +591,43 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
                 pass
         return ANSI(t)
 
+    def _render_text() -> str:
+        """The log text exactly as _log_formatted will render it (marker swapped)."""
+        t = log["text"]
+        if SPKR_MARKER in t:
+            frame = SPKR_FRAMES[int(time.monotonic() * 3) % len(SPKR_FRAMES)]
+            t = t.replace(SPKR_MARKER, frame)
+        return t
+
+    _line_cache = {"sig": None, "n": 0}
+
+    def _content_lines() -> int:
+        """Number of content lines the renderer will split out of the text —
+        computed through the same to_formatted_text pipeline it uses."""
+        t = _render_text()
+        if not t:
+            return 0
+        sig = (len(t), t[-48:] if t else "")
+        if _line_cache["sig"] != sig:
+            try:
+                joined = "".join(f[1] for f in to_formatted_text(ANSI(t)))
+            except Exception:
+                joined = t
+            _line_cache["sig"] = sig
+            _line_cache["n"] = joined.count("\n") + 1
+        return _line_cache["n"]
+
     def _log_cursor():
         """Scroll drives off the logical cursor position: anchored to the last
         line for auto-scroll; PgUp moves the anchor up by the bias amount.
-        (Window.get_vertical_scroll is never consulted in the wrapped path.)"""
-        text = log["text"]
-        if not text:
+        Clamped to the rendered content so the renderer can never look up an
+        out-of-range line."""
+        n = _content_lines()
+        if n <= 0:
             return Point(x=0, y=0)
-        last = max(0, text.count("\n") + (0 if text.endswith("\n") else 1) - 1)
-        if log["bias"] > 0:
-            return Point(x=0, y=max(0, last - log["bias"]))
-        return Point(x=0, y=last)
+        last = n - 1
+        y = max(0, last - log["bias"]) if log["bias"] > 0 else last
+        return Point(x=0, y=min(y, last))
 
     class _AutoHideScrollbar(ScrollbarMargin):
         """Scrollbar on the right edge, hidden while the log fits on screen."""
@@ -649,11 +672,7 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
 
     def _selection_lines() -> list:
         """Log text the way it is rendered: speaker marker swapped, no ANSI."""
-        t = log["text"]
-        if SPKR_MARKER in t:
-            frame = SPKR_FRAMES[int(time.monotonic() * 3) % len(SPKR_FRAMES)]
-            t = t.replace(SPKR_MARKER, frame)  # same glyph the log displays
-        return _strip_ansi(t).split("\n")
+        return _strip_ansi(_render_text()).split("\n")
 
     def _apply_selection(frags, span):
         """Re-render formatted-text fragments with the selected span inverted.

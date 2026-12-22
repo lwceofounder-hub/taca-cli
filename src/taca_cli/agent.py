@@ -406,6 +406,7 @@ class Agent:
                 return "", []
             # Some backends deliver parse failures as plain assistant text:
             # empty turns and unparseable tool-call wrappers are worth one retry.
+            self._empty_streak = (getattr(self, "_empty_streak", 0) + 1) if not text else 0
             if not tool_calls and (not text or _looks_like_server_error(text)):
                 reason = "empty response" if not text else "server tool-call parse error"
                 self._last_parse_error = text
@@ -416,11 +417,18 @@ class Agent:
                     time.sleep(min(1 * attempt, 3))
                     self._tool_parse_nudge()
                 else:
-                    # empty turns usually mean the server is mid-load/reload;
-                    # hammering it instantly just fails all 3 attempts. Back off.
-                    time.sleep(min(2 * attempt, 6))
+                    # empty turns usually mean the model session is wedged or
+                    # mid-load. Back off; after two in a row bounce the model
+                    # (unload; the next attempt reloads fresh) instead of
+                    # hammering a dead session.
                     from .debuglog import dlog
                     dlog("agent", "empty response (attempt %d/%d)" % (attempt, MAX_RETRIES))
+                    if self._empty_streak >= 2:
+                        dlog("agent", "bouncing the model after %d empty responses" % self._empty_streak)
+                        time.sleep(2)
+                        self.unload_model()
+                        continue  # don't consume an attempt on a dead session
+                    time.sleep(min(2 * attempt, 6))
                 self.console.print(
                     f"[dim]Bad turn ({reason}); retrying (attempt {attempt}/{MAX_RETRIES})...[/dim]"
                 )
