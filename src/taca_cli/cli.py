@@ -97,6 +97,9 @@ REPL_STYLE = PromptStyle.from_dict({
     "queued-item": "fg:#b8b8b8",
     "border": "fg:#6a6a6a",
     "caret": "fg:#e5e5e5 bold",
+    "scrollbar.background": "bg:#3a3a3a",
+    "scrollbar.button": "bg:#7a7a7a",
+    "scrollbar.arrow": "fg:#7a7a7a",
     "approval-hint": "fg:ansiyellow",
     "approval-selected": "fg:#000000 bg:cyan bold",
     "approval": "fg:#e5e5e5",
@@ -285,6 +288,7 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
     from prompt_toolkit.layout import HSplit, VSplit, Window, FormattedTextControl, Layout
     from prompt_toolkit.layout.controls import BufferControl
     from prompt_toolkit.layout.menus import CompletionsMenu
+    from prompt_toolkit.layout.margins import ScrollbarMargin
     from prompt_toolkit.layout.dimension import Dimension as D
     from prompt_toolkit.filters import Condition
 
@@ -525,6 +529,14 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
             return Point(x=0, y=max(0, last - log["bias"]))
         return Point(x=0, y=last)
 
+    class _AutoHideScrollbar(ScrollbarMargin):
+        """Scrollbar on the right edge, hidden while the log fits on screen."""
+
+        def create_margin(self, window_render_info, width, height):
+            if window_render_info.content_height <= window_render_info.window_height:
+                return []
+            return super().create_margin(window_render_info, width, height)
+
     _log_control = FormattedTextControl(
         text=_log_formatted, show_cursor=False, get_cursor_position=_log_cursor
     )
@@ -547,6 +559,7 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
     log_window = Window(
         content=_log_control,
         wrap_lines=True,
+        right_margins=[_AutoHideScrollbar(display_arrows=True)],
     )
     status_window = Window(
         content=FormattedTextControl(text=status_control_text, show_cursor=False),
