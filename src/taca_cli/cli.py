@@ -283,8 +283,9 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
     from prompt_toolkit.application import Application
     from prompt_toolkit.buffer import Buffer
     from prompt_toolkit.data_structures import Point
-    from prompt_toolkit.formatted_text import ANSI
+    from prompt_toolkit.formatted_text import ANSI, to_formatted_text
     from prompt_toolkit.filters import has_completions
+    from prompt_toolkit.utils import get_cwidth
     from prompt_toolkit.layout import HSplit, VSplit, Window, FormattedTextControl, Layout
     from prompt_toolkit.layout.controls import BufferControl
     from prompt_toolkit.layout.menus import CompletionsMenu
@@ -313,8 +314,9 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
                 cut = text.find("\n", len(text) - 800_000)
                 text = text[cut + 1:] if cut != -1 else text[-700_000:]
             log["text"] = text
-            # new output arrived: snap back to the newest line so the scroll
-            # bar follows the activity (End/PgDn still scroll manually)
+            # new output arrived: drop any selection highlight and snap back to
+            # the newest line so the scroll bar follows the activity
+            sel_state["hi"] = None
             log["bias"] = 0
             app.invalidate()
 
@@ -556,7 +558,15 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
         if SPKR_MARKER in t:
             frame = SPKR_FRAMES[int(time.monotonic() * 3) % len(SPKR_FRAMES)]
             t = t.replace(SPKR_MARKER, frame)
-        return ANSI(t) if t else ""
+        if not t:
+            return ""
+        hi = sel_state.get("hi")
+        if hi:
+            try:
+                return _apply_selection(list(to_formatted_text(ANSI(t))), hi)
+            except Exception:
+                pass
+        return ANSI(t)
 
     def _log_cursor():
         """Scroll drives off the logical cursor position: anchored to the last
@@ -582,13 +592,61 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
         text=_log_formatted, show_cursor=False, get_cursor_position=_log_cursor
     )
 
-    sel_state = {"start": None}  # drag-selection: (content line, col) at press
+    sel_state = {"start": None, "hi": None}  # drag start + active highlight span
 
     def _strip_ansi(text: str) -> str:
         import re as _re
         return _re.sub(
             r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07|\x1b[()][0-9A-B]?", "", text
         )
+
+    def _apply_selection(frags, span):
+        """Re-render formatted-text fragments with the selected span inverted.
+        Cells are display columns; wide chars are covered if they overlap."""
+        (y1, x1), (y2, x2) = span
+        plain = bool(x2) or y1 != y2
+
+        def selected(line, col, width=1):
+            if line < y1 or line > y2:
+                return False
+            if y1 == y2:
+                return x1 <= col < max(x2, x1 + 1)
+            if line == y1:
+                return col >= x1
+            if line == y2:
+                return (col < x2) if plain else True
+            return True
+
+        out = []
+        line, col = 0, 0
+        for frag in frags:
+            style, text = frag[0], frag[1]
+            rest = frag[2:]
+            cur_style, buf = style, ""
+            for ch in text:
+                if ch == "\n":
+                    if buf:
+                        out.append((cur_style, buf, *rest))
+                        buf = ""
+                    out.append((style, "\n", *rest))
+                    line += 1
+                    col = 0
+                    cur_style = style
+                    continue
+                width = get_cwidth(ch) or 1
+                want = selected(line, col, width) or (width > 1 and selected(line, col + width - 1))
+                seg_style = (style + " reverse") if want else style
+                if seg_style != cur_style:
+                    if buf:
+                        out.append((cur_style, buf, *rest))
+                    cur_style, buf = seg_style, ch
+                else:
+                    buf += ch
+                col += width
+            if buf:
+                out.append((cur_style, buf, *rest))
+        return out
+
 
     def _copy_to_clipboard(text: str) -> bool:
         """System clipboard for the drag selection (pbcopy on macOS, xclip or
@@ -626,16 +684,18 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
         elif et == MouseEventType.SCROLL_DOWN:
             log["bias"] = max(0, log["bias"] - 5)
         elif et == MouseEventType.MOUSE_DOWN and mouse_event.button == MouseButton.LEFT:
+            sel_state["hi"] = None  # click re-arms and clears any highlight
             sel_state["start"] = (mouse_event.position.y, mouse_event.position.x)
         elif et == MouseEventType.MOUSE_UP and sel_state["start"] is not None:
             start = sel_state["start"]
             sel_state["start"] = None
             pos = (mouse_event.position.y, mouse_event.position.x)
-            if pos == start:
-                return None  # a plain click, not a drag
-            data = _selection_text(start, pos)
-            data = _strip_ansi(data)
-            if data.strip():
+            if pos != start:
+                span = tuple(sorted([start, pos]))
+            else:
+                span = None
+            data = _strip_ansi(_selection_text(start, pos)) if span else ""
+            if span and data.strip():
                 if _copy_to_clipboard(data):
                     sink_console.print(
                         f"[green]📋 copied {len(data)} chars → clipboard[/green] "
@@ -643,6 +703,8 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
                     )
                 else:
                     sink_console.print("[yellow]no clipboard tool found (pbcopy/xclip/wl-copy)[/yellow]")
+                # set the highlight last: the 📋 print above would clear it
+                sel_state["hi"] = span
                 app.invalidate()
             return None
         else:
