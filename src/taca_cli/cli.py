@@ -974,8 +974,14 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
     caret_window.content.mouse_handler = _outside_mouse
 
     def _poke():
+        """Invalidate the UI every 0.4s; must survive app teardown and any
+        transient error, or the spinner/status freezes mid-task."""
+        from .debuglog import dlog
         while True:
-            app.invalidate()
+            try:
+                app.invalidate()
+            except Exception as exc:
+                dlog("poke", "invalidate failed: %r" % (exc,))
             time.sleep(0.4)
 
     threading.Thread(target=_poke, daemon=True).start()
