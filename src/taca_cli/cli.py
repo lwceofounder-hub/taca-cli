@@ -661,12 +661,22 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
         return False
 
     def _selection_text(a, b) -> str:
-        """Extract the dragged region from the log (content line/col coords)."""
+        """Extract the dragged region from the log (content line/col coords).
+
+        The mouse position maps to the *rendered* text (no ANSI escapes, no
+        speaker marker), so slicing must happen on that same plain text —
+        otherwise styled lines get truncated."""
         (y1, x1), (y2, x2) = sorted([a, b])
-        lines = log["text"].split("\n")
+        t = log["text"]
+        if SPKR_MARKER in t:
+            t = t.replace(SPKR_MARKER, "◉")  # stand-in for the rendered frame
+        lines = _strip_ansi(t).split("\n")
         if y1 >= len(lines):
             return ""
         y2 = min(y2, len(lines) - 1)
+        y1 = min(y1, y2)
+        x1 = max(0, min(x1, len(lines[y1])))
+        x2 = max(0, min(x2, len(lines[y2])))
         if y1 == y2:
             return lines[y1][x1:x2 if x2 > x1 else len(lines[y1])]
         mid = lines[y1 + 1:y2]
