@@ -113,7 +113,7 @@ SPKR_FRAMES = ("🔈", "🔉", "🔊", "🔉")
 SPKR_MARKER = "SPKRLOGO"
 
 APPROVAL_CHOICES = ("1. Yes", "2. Yes, don't ask again this session", "3. No")
-SPINNER_FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+SPINNER_FRAMES = ("⛏️", "⛏️", "⛏️⛏️", "⛏️", "⛏️⛏️", "⛏️", "🪨", "⛏️⛏️", "⛏️", "💎")
 
 
 @app.command()
@@ -507,6 +507,18 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
     @kb.add("end")
     def _(event):
         log["bias"] = 0
+        app.invalidate()
+
+    @kb.add("up", eager=True, filter=Condition(lambda: agent._approval_pending is None))
+    @kb.add("down", eager=True, filter=Condition(lambda: agent._approval_pending is None))
+    def _(event):
+        # Terminals that translate the wheel into arrow keys (mouse reporting
+        # off, selection mode) scroll the log through these same arrow keys.
+        key = event.key_sequence[-1].key
+        if key == "up":
+            log["bias"] += 4
+        else:
+            log["bias"] = max(0, log["bias"] - 4)
         app.invalidate()
 
     @kb.add("c-c")
