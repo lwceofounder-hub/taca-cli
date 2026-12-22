@@ -300,7 +300,7 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
 
     log = {"text": "", "bias": 0}
     state = {"thread": None, "exit": False, "last_ctrlc": 0.0, "fresh": new_session}
-    app_state = {"mouse_on": True}  # Alt+M toggles mouse reporting for text copy
+    app_state = {"mouse_on": False}  # selection/copy by default; Alt+M = wheel scroll
 
     class LogSink:
         """file-like sink: everything rich prints lands in the agent log."""
@@ -484,11 +484,13 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
     def _(event):
         app_state["mouse_on"] = not app_state["mouse_on"]
         if app_state["mouse_on"]:
-            sink_console.print("[dim]🖱 mouse mode ON — the wheel scrolls the log (Alt+M to select/copy text)[/dim]")
+            sink_console.print(
+                "[dim]🖱 mouse mode ON — the wheel scrolls the log now; "
+                "Alt+M back to text selection[/dim]"
+            )
         else:
             sink_console.print(
-                "[green]🖱 mouse mode OFF — select and copy text with your normal drag; "
-                "Alt+M turns wheel-scrolling back on[/green]"
+                "[green]🖱 mouse mode OFF — drag to select and copy (Alt+M turns wheel-scrolling on)[/green]"
             )
         app.invalidate()
 
@@ -651,7 +653,7 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
                 f"model [cyan]{agent.model}[/cyan] · approval [magenta]{agent.approval}[/magenta] · "
                 f"workspace [cyan]{agent.workspace}[/cyan]\n"
                 "[dim]/help for commands · type freely while working (it queues) · PgUp/PgDn scroll · "
-            "wheel scroll · Alt+M = select/copy text[/dim]",
+            "drag to select/copy · Alt+M = wheel scroll[/dim]",
                 border_style="magenta",
                 title="taca",
             )
