@@ -25,6 +25,7 @@ from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.patch_stdout import patch_stdout
 from prompt_toolkit.styles import Style as PromptStyle
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 
 from . import __version__
