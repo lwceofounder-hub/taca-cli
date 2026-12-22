@@ -379,6 +379,19 @@ class Agent:
                 time.sleep(min(2 * attempt, 6))
                 continue
             except APIStatusError as exc:
+                msg = str(exc)
+                if getattr(exc, "status_code", None) == 500 and (
+                    "function_calls" in msg.lower() or "wrapper" in msg.lower()
+                ):
+                    # the engine's tool-call parser choked on the model's call
+                    # wrapper; same class as the in-band parse error — nudge and
+                    # retry instead of killing the task.
+                    self._last_parse_error = msg
+                    from .debuglog import dlog
+                    dlog("agent", "500 tool-call parse error (attempt %d/%d)" % (attempt, MAX_RETRIES))
+                    time.sleep(min(1 * attempt, 3))
+                    self._tool_parse_nudge()
+                    continue
                 self._clear_nudge()
                 self.console.print(f"[red]API error {exc.status_code}: {escape(truncate(str(exc), 500))}[/red]")
                 self._api_failed = True
