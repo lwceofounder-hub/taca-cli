@@ -98,6 +98,12 @@ REPL_STYLE = PromptStyle.from_dict({
 })
 
 
+# Animated speaker logo in front of echoed prompts: the marker is written into
+# the log as plain text and swapped for the current frame at render time, so
+# every prompt keeps pulsing while taca is active.
+SPKR_FRAMES = ("🔈", "🔉", "🔊", "🔉")
+SPKR_MARKER = "SPKRLOGO"
+
 APPROVAL_CHOICES = ("1. Yes", "2. Yes, don't ask again this session", "3. No")
 SPINNER_FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 
@@ -410,8 +416,8 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False) -> None:
                 return
             agent.queue_input(user_input)
             sink_console.print(
-                "[bold cyan]Your Prompt:[/bold cyan] "
-                f"{user_input} [dim](queued — runs after the current task)[/dim]"
+                f"[cyan]{SPKR_MARKER}[/cyan] {user_input} "
+                "[dim](queued — runs after the current task)[/dim]"
             )
             return
         if user_input.startswith("/") and cmd not in WORKER_SLASH:
@@ -420,7 +426,7 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False) -> None:
                 app.exit()
             return
 
-        sink_console.print(f"[bold cyan]Your Prompt:[/bold cyan] {user_input}")
+        sink_console.print(f"[cyan]{SPKR_MARKER}[/cyan] {user_input}")
 
         def run():
             state["exit"] = run_task_chain(agent, config, text=user_input, console=sink_console) or state["exit"]
@@ -506,8 +512,20 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False) -> None:
         state["exit"] = True
         app.exit()
 
+    def _log_formatted():
+        """Log text, with the echoed-prompt speaker marker swapped for the
+        currently animating frame (the 0.4s poke invalidation drives it)."""
+        t = log["text"]
+        if SPKR_MARKER in t:
+            frame = SPKR_FRAMES[int(time.monotonic() * 3) % len(SPKR_FRAMES)]
+            t = t.replace(SPKR_MARKER, frame)
+        return ANSI(t) if t else ""
+
     log_window = Window(
-        content=FormattedTextControl(text=lambda: ANSI(log["text"]) if log["text"] else "", show_cursor=False),
+        content=FormattedTextControl(
+            text=lambda: _log_formatted(),
+            show_cursor=False,
+        ),
         wrap_lines=True,
         # stick to the newest output, minus the user's scroll-up offset
         get_vertical_scroll=lambda wi, cursor, height: max(0, max(0, wi.ui_content.line_count - height) - log["bias"]),
