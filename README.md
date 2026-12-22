@@ -16,7 +16,7 @@ Or with wget, or `bash install.sh` after cloning:
 wget -qO- https://raw.githubusercontent.com/lwceofounder-hub/taca-cli/main/install.sh | bash
 ```
 
-The script handles everything: fetches the latest source from GitHub, creates an isolated `.venv`, installs the package, and puts `taca` on your `PATH`. Requirements: Python **3.11+** and either `git` or `curl`/`wget`.
+The script handles everything: fetches the latest source from GitHub, creates an isolated `.venv`, installs the package, and puts `taca` on your `PATH`. Requirements: Python **3.9+** (3.11+ recommended) and either `git` or `curl`/`wget`.
 
 ```bash
 bash install.sh            # first install / reinstall
@@ -44,7 +44,7 @@ All paths are jailed to the current workspace — traversal (`../`) and symlink 
 
 ## Setup
 
-Requires Python **3.11+** and [Ollama](https://ollama.com) (or another OpenAI-compatible server):
+Requires Python **3.9+** and [Ollama](https://ollama.com) (or another OpenAI-compatible server):
 
 ```bash
 ollama pull muse-glimmer-1.5:30b-q4_K

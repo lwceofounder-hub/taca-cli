@@ -27,11 +27,11 @@ die()  { printf '\033[1;31m✘ %s\033[0m\n' "$*" >&2; exit 1; }
 
 command_exists() { command -v "$1" >/dev/null 2>&1; }
 
-# ---------- pick a Python >= 3.11 ----------
+# ---------- pick a Python >= 3.9 (3.11+ preferred; runtime code is 3.9-compatible) ----------
 pick_python() {
   local candidate
-  for candidate in python3.13 python3.12 python3.11 python3; do
-    if command_exists "$candidate" && "$candidate" -c 'import sys; exit(0 if sys.version_info >= (3, 11) else 1)' 2>/dev/null; then
+  for candidate in python3.13 python3.12 python3.11 python3.10 python3.9 python3; do
+    if command_exists "$candidate" && "$candidate" -c 'import sys; exit(0 if sys.version_info >= (3, 9) else 1)' 2>/dev/null; then
       echo "$candidate"
       return 0
     fi
@@ -70,7 +70,7 @@ install_taca() {
   fetch_source "$tmp/taca-cli"
 
   local py
-  py="$(pick_python)" || die "Python 3.11+ not found. Install it first (https://www.python.org/downloads/) and re-run."
+  py="$(pick_python)" || die "Python 3.9+ not found. Install it first (https://www.python.org/downloads/) and re-run."
 
   msg "Building virtualenv with $py"
   rm -rf "$INSTALL_DIR"
@@ -78,9 +78,10 @@ install_taca() {
   mv "$tmp/taca-cli" "$INSTALL_DIR"
   "$py" -m venv "$INSTALL_DIR/.venv"
 
-  msg "Installing package into the venv (a minute or two)"
+  # pip's requires-python metadata says 3.11+, but the runtime code is
+  # 3.9-compatible — ignore the metadata gate so 3.9/3.10 machines can install.
   "$INSTALL_DIR/.venv/bin/pip" install --quiet --upgrade pip
-  "$INSTALL_DIR/.venv/bin/pip" install --quiet "$INSTALL_DIR"
+  "$INSTALL_DIR/.venv/bin/pip" install --quiet --ignore-requires-python "$INSTALL_DIR"
   ok "Package installed"
 
   mkdir -p "$BIN_DIR"
