@@ -35,14 +35,9 @@ RETRYABLE = (APIConnectionError, APITimeoutError, RateLimitError)
 
 
 def _error_trace(message: str) -> None:
-    """Development aid: record task failures/give-ups with a timestamp so
-    intermittent errors on real hardware can be diagnosed afterwards."""
-    try:
-        from datetime import datetime
-        with open(os.path.expanduser("~/.taca/error-debug.log"), "a", encoding="utf-8") as f:
-            f.write("%s %s\n" % (datetime.now().strftime("%m-%d %H:%M:%S"), message))
-    except Exception:
-        pass
+    """Record task failures/give-ups into the per-run debug log file."""
+    from .debuglog import dlog
+    dlog("error", message)
 
 
 def _looks_like_server_error(text: str) -> bool:
@@ -326,6 +321,8 @@ class Agent:
                     # encoding; retry the identical request is useless, so
                     # change the context and carry the server's message.
                     self._last_parse_error = str(exc)
+                    from .debuglog import dlog
+                    dlog("agent", "tool-call encode error (attempt %d): %s" % (attempt, exc))
                     time.sleep(min(1 * attempt, 3))
                     self._tool_parse_nudge()
                     continue
@@ -352,6 +349,8 @@ class Agent:
                     # empty turns usually mean the server is mid-load/reload;
                     # hammering it instantly just fails all 3 attempts. Back off.
                     time.sleep(min(2 * attempt, 6))
+                    from .debuglog import dlog
+                    dlog("agent", "empty response (attempt %d/%d)" % (attempt, MAX_RETRIES))
                 self.console.print(
                     f"[dim]Bad turn ({reason}); retrying (attempt {attempt}/{MAX_RETRIES})...[/dim]"
                 )

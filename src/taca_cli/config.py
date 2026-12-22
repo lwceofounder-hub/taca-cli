@@ -32,6 +32,7 @@ class TacaConfig:
     system_prompt: str = ""
     unload_on_exit: bool = True  # release the model from Ollama RAM when the CLI exits
     unload_on_idle: bool = False  # also release after every completed response
+    debug_log: bool = True  # per-run diagnostic file in ~/.taca/logs/ — disable when done testing
     autosave_session: bool = True  # keep the conversation per-workspace, resume next launch
 
     @classmethod

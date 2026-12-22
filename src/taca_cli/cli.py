@@ -169,6 +169,10 @@ def main(
         raise typer.Exit(1)
 
     agent = Agent(config, console, workspace=workdir)
+    from .debuglog import boot_info, set_enabled
+    set_enabled(config.debug_log)
+    boot_info(version=__version__, model=config.model, workspace=str(workdir),
+              approval=config.approval_mode, exit_code_path="n/a")
     agent.ensure_system()
     _start_unload_watchdog(agent, config)
     _install_death_handlers(agent)
@@ -626,19 +630,15 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
     sel_state = {"start": None, "hi": None, "anchor": None, "last_full": (0, 0)}
 
     def _mouse_trace(event_label, mouse_event=None):
-        """Development aid: append every mouse event we receive to
-        ~/.taca/mouse-debug.log so a failing drag on real hardware can be
-        diagnosed from the actual event stream."""
-        try:
-            with open(os.path.expanduser("~/.taca/mouse-debug.log"), "a", encoding="utf-8") as f:
-                if mouse_event is not None:
-                    f.write("%s %s btn=%s pos=(%d,%d)\n" % (
-                        event_label, mouse_event.event_type.name,
-                        mouse_event.button, mouse_event.position.x, mouse_event.position.y))
-                else:
-                    f.write(event_label + "\n")
-        except Exception:
-            pass
+        """Record every mouse event we receive in the per-run debug file so a
+        failing drag on real hardware can be diagnosed afterwards."""
+        from .debuglog import dlog
+        if mouse_event is not None:
+            dlog("mouse", "%s %s btn=%s pos=(%d,%d)" % (
+                event_label, mouse_event.event_type.name, mouse_event.button,
+                mouse_event.position.x, mouse_event.position.y))
+        else:
+            dlog("mouse", event_label)
 
     def _strip_ansi(text: str) -> str:
         import re as _re
@@ -1000,6 +1000,8 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
     _exit_unload(agent, config)
     if state["exit"]:
         real_console.print("[dim]bye.[/dim]")
+    from .debuglog import shutdown_info
+    shutdown_info(cancelled=bool(agent.cancel_requested.is_set()))
 
 
 def _handle_slash(agent: Agent, config: TacaConfig, line: str, console=None) -> bool:  # returns True to exit
