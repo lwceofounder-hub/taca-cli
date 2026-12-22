@@ -243,7 +243,9 @@ def test_auto_compact_triggers_when_context_heavy(tmp_path):
     (tmp_path / "big.txt").write_text("y" * 20_000)
     agent = Agent(
         TacaConfig(
-            approval_mode="auto", max_turns=5, max_context_chars=10_000, auto_compact=True
+            approval_mode="auto", max_turns=5, num_ctx=2048,
+            tool_result_history_chars=25_000,  # keep the raw 20k result in history
+            auto_compact=True,
         ),
         Console(),
         workspace=tmp_path,
@@ -260,9 +262,10 @@ def test_auto_compact_triggers_when_context_heavy(tmp_path):
     agent.run("read big.txt")
 
     assert len(agent.client.calls) == 3
-    assert "tools" not in agent.client.calls[1]  # summarizer runs without tools
-    joined = " ".join(str(m.get("content") or "") for m in agent.messages)
-    assert "Earlier work summary" in joined
+    summarizer = [c for c in agent.client.calls
+                  if "Summarize the conversation above" in " ".join(str(m.get("content") or "") for m in c["messages"])]
+    assert len(summarizer) == 1
+    assert "tools" not in summarizer[0]  # summarizer runs without tools
     assert agent.messages[-1]["content"] == "done after compaction."
 
 
