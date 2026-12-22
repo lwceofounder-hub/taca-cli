@@ -612,8 +612,36 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
         # exact height each pass: grows with wrapped input, absorbs nothing else
         height=lambda: _input_row_height(),
     )
+    def _banner_text():
+        """The taca banner, pinned at the top: re-rendered live so it also
+        reflows on terminal resize. It is NOT part of the scrolling log."""
+        import io
+
+        try:
+            width = app.output.get_size().columns
+        except Exception:
+            width = cols
+        buf = io.StringIO()
+        Console(file=buf, force_terminal=True, color_system="256", width=max(20, width)).print(
+            Panel(
+                "[bold magenta]Taca CLI[/bold magenta] [dim]" + __version__ + "[/dim]\n"
+                f"model [cyan]{agent.model}[/cyan] · approval [magenta]{agent.approval}[/magenta] · "
+                f"workspace [cyan]{agent.workspace}[/cyan]\n"
+                "[dim]/help for commands · type freely while working (it queues) · PgUp/PgDn scrolls[/dim]",
+                border_style="magenta",
+                title="taca",
+            )
+        )
+        return ANSI(buf.getvalue() + "\n")  # one blank spacer line under the banner
+
+    top_window = Window(
+        content=FormattedTextControl(text=_banner_text, show_cursor=False),
+        dont_extend_height=True,
+    )
+
     layout = HSplit([
-        log_window,
+        top_window,   # pinned banner at the very top
+        log_window,   # scrollable space between the banner and the input box
         status_window,  # working/approval/queued hints sit right above the box
         # Claude-style: typing '/' pops the command list right above the box
         CompletionsMenu(max_height=6, scroll_offset=1, extra_filter=has_completions),
@@ -629,18 +657,6 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
             time.sleep(0.4)
 
     threading.Thread(target=_poke, daemon=True).start()
-
-    # banner + guide straight into the log
-    sink_console.print(
-        Panel(
-            "[bold magenta]Taca CLI[/bold magenta] [dim]" + __version__ + "[/dim]\n"
-            f"model [cyan]{agent.model}[/cyan] · approval [magenta]{agent.approval}[/magenta] · "
-            f"workspace [cyan]{agent.workspace}[/cyan]\n"
-            "[dim]/help for commands · type freely while working (it queues) · PgUp/PgDn scrolls[/dim]",
-            border_style="magenta",
-            title="taca",
-        )
-    )
 
     # A /resume <name> via the --resume flag already replaced the context in
     # main(); don't clobber it with the workspace autosave here.
