@@ -258,12 +258,31 @@ class Agent:
                         self.messages.pop()
                         return
                     self.messages.append({"role": "assistant", "content": text})
+                    # A turn that ends mid-sentence (e.g. 'now wiring a testable
+                    # "') usually means the engine swallowed its tool call — the
+                    # chain would idle with the task unfinished. Nudge the model
+                    # to continue and re-emit the call (bounded).
+                    probe = text.rstrip()
+                    ends = probe[-1:] if probe else ""
+                    if (ends and ends not in (".", "!", "?", "?", ")", "]", "…", ":", ";", ",", "\n")
+                            and self._continuations < 2):
+                        self._continuations += 1
+                        from .debuglog import dlog
+                        dlog("agent", "turn looked truncated; nudging continuation %d" % self._continuations)
+                        self.messages.append({
+                            "role": "user",
+                            "content": ("Your reply stopped mid-sentence before issuing the tool "
+                                        "call. Continue exactly where it stopped and issue the "
+                                        "same tool call in the proper format."),
+                        })
+                        continue
                     return
                 self.messages.append({
                     "role": "assistant",
                     "content": text or None,
                     "tool_calls": tool_calls,
                 })
+                self._continuations = 0
                 for call in tool_calls:
                     self.messages.append({
                         "role": "tool",
