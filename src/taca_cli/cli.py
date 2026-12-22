@@ -300,6 +300,7 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
 
     log = {"text": "", "bias": 0}
     state = {"thread": None, "exit": False, "last_ctrlc": 0.0, "fresh": new_session}
+    app_state = {"mouse_on": True}  # Alt+M toggles mouse reporting for text copy
 
     class LogSink:
         """file-like sink: everything rich prints lands in the agent log."""
@@ -401,9 +402,20 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
             if not user_input:
                 # bare Enter on the arrow-key menu: commit the selected option
                 sel = pending.get("sel")
-                agent.resolve_approval(APPROVAL_CHOICES[0 if sel is None else sel][0])
+                choice = APPROVAL_CHOICES[0 if sel is None else sel]
+                agent.resolve_approval(choice[0])
+                sink_console.print(f"[green]👉 {choice[2:].strip()}[/green]")
                 return
             agent.resolve_approval(user_input)
+            answer = user_input.strip().lower()
+            if answer == "" or answer.startswith("1") or answer in ("y", "yes"):
+                sink_console.print("[green]👉 Yes[/green]")
+            elif answer.startswith("2") or answer in ("a", "always"):
+                sink_console.print("[green]👉 Yes, don't ask again this session[/green]")
+            elif answer.startswith("3") or answer in ("n", "no"):
+                sink_console.print("[red]👉 No[/red]")
+            else:  # a typed instruction doubles as a denial
+                sink_console.print(f"[red]👉 {user_input}[/red]")
             return
         if is_busy():
             if cmd in INSTANT_SLASH:
@@ -464,6 +476,18 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
             return max(1, os.get_terminal_size().lines - 3)
         except OSError:
             return 20
+
+    @kb.add("escape", "m", eager=True)
+    def _(event):
+        app_state["mouse_on"] = not app_state["mouse_on"]
+        if app_state["mouse_on"]:
+            sink_console.print("[dim]🖱 mouse mode ON — the wheel scrolls the log (Alt+M to select/copy text)[/dim]")
+        else:
+            sink_console.print(
+                "[green]🖱 mouse mode OFF — select and copy text with your normal drag; "
+                "Alt+M turns wheel-scrolling back on[/green]"
+            )
+        app.invalidate()
 
     @kb.add("pageup")
     def _(event):
@@ -623,7 +647,8 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
                 "[bold magenta]Taca CLI[/bold magenta] [dim]" + __version__ + "[/dim]\n"
                 f"model [cyan]{agent.model}[/cyan] · approval [magenta]{agent.approval}[/magenta] · "
                 f"workspace [cyan]{agent.workspace}[/cyan]\n"
-                "[dim]/help for commands · type freely while working (it queues) · PgUp/PgDn scrolls[/dim]",
+                "[dim]/help for commands · type freely while working (it queues) · PgUp/PgDn scroll · "
+            "wheel scroll · Alt+M = select/copy text[/dim]",
                 border_style="magenta",
                 title="taca",
             )
@@ -648,8 +673,9 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
     app = Application(
         layout=Layout(layout), key_bindings=kb, style=REPL_STYLE, full_screen=True,
         # mouse reporting on: the wheel scrolls the log instead of the terminal
-        # dragging the whole alternate screen into its scrollback.
-        mouse_support=True,
+        # dragging the whole alternate screen into its scrollback. Alt+M toggles
+        # it off for text selection/copy.
+        mouse_support=Condition(lambda: app_state["mouse_on"]),
     )
 
     def _poke():

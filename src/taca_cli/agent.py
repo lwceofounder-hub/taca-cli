@@ -328,6 +328,10 @@ class Agent:
                 reason = "empty response" if not text else "server tool-call parse error"
                 if reason != "empty response":
                     self._tool_parse_nudge()
+                else:
+                    # empty turns usually mean the server is mid-load/reload;
+                    # hammering it instantly just fails all 3 attempts. Back off.
+                    time.sleep(min(2 * attempt, 6))
                 self.console.print(
                     f"[dim]Bad turn ({reason}); retrying (attempt {attempt}/{MAX_RETRIES})...[/dim]"
                 )
@@ -336,6 +340,11 @@ class Agent:
             return text, tool_calls
         self._clear_nudge()
         self.console.print(f"[red]Giving up after {MAX_RETRIES} attempts: {last_exc or 'bad turns'}[/red]")
+        self.console.print(
+            "[dim]the model server is likely mid-load or busy — ask again in a moment "
+            "(the message was dropped, so just retype it or press ↑ then Enter); "
+            "if it keeps failing, /unload frees the model and taca reloads it on the next ask.[/dim]"
+        )
         self._api_failed = True
         return "", []
 
