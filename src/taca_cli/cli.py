@@ -113,45 +113,6 @@ APPROVAL_CHOICES = ("1. Yes", "2. Yes, don't ask again this session", "3. No")
 SPINNER_FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 
 
-def _make_repl_kb(agent: Agent) -> KeyBindings:
-    """Enter commits (with completion support); while an approval is pending,
-    ↑/↓ switch the choices inside the input field itself, Claude-style."""
-    from prompt_toolkit.filters import Condition
-
-    kb = KeyBindings()
-    pending_filter = Condition(lambda: agent._approval_pending is not None)
-
-    @kb.add("enter")
-    def _(event):
-        buffer = event.current_buffer
-        state = buffer.complete_state
-        if state is not None and state.completions and state.current_completion is not None:
-            buffer.apply_completion(state.current_completion)
-        buffer.validate_and_handle()
-
-    def _select(event, direction: int) -> None:
-        pending = agent._approval_pending
-        current = pending.get("sel")
-        if current is None:
-            idx = 0 if direction > 0 else len(APPROVAL_CHOICES) - 1
-        else:
-            idx = min(len(APPROVAL_CHOICES) - 1, current + 1) if direction > 0 else max(0, current - 1)
-        pending["sel"] = idx
-        buffer = event.current_buffer
-        buffer.text = APPROVAL_CHOICES[idx]
-        buffer.cursor_position = len(buffer.text)
-
-    @kb.add("up", filter=pending_filter)
-    def _(event):
-        _select(event, -1)
-
-    @kb.add("down", filter=pending_filter)
-    def _(event):
-        _select(event, +1)
-
-    return kb
-
-
 @app.command()
 def main(
     prompt: list[str] = typer.Argument(
@@ -433,7 +394,12 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
                 if cmd == "/auto" and agent.approval == "auto":
                     agent.resolve_approval("1")  # the current action no longer needs to ask
                 return
-            agent.resolve_approval(user_input)  # empty Enter = Yes by default
+            if not user_input:
+                # bare Enter on the arrow-key menu: commit the selected option
+                sel = pending.get("sel")
+                agent.resolve_approval(APPROVAL_CHOICES[0 if sel is None else sel][0])
+                return
+            agent.resolve_approval(user_input)
             return
         if is_busy():
             if cmd in INSTANT_SLASH:
@@ -479,6 +445,7 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
     @kb.add("up", filter=Condition(lambda: agent._approval_pending is not None))
     @kb.add("down", filter=Condition(lambda: agent._approval_pending is not None))
     def _(event):
+        # switch the highlighted option only — the input field stays untouched
         direction = 1 if event.key_sequence[-1].key == "down" else -1
         pending = agent._approval_pending
         current = pending.get("sel")
@@ -487,9 +454,6 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
         else:
             idx = min(len(APPROVAL_CHOICES) - 1, current + 1) if direction > 0 else max(0, current - 1)
         pending["sel"] = idx
-        buffer = event.current_buffer
-        buffer.text = APPROVAL_CHOICES[idx]
-        buffer.cursor_position = len(buffer.text)
 
     def _row_step() -> int:
         try:
@@ -561,8 +525,27 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
             return Point(x=0, y=max(0, last - log["bias"]))
         return Point(x=0, y=last)
 
+    _log_control = FormattedTextControl(
+        text=_log_formatted, show_cursor=False, get_cursor_position=_log_cursor
+    )
+
+    def _log_mouse(mouse_event):
+        """Mouse wheel scrolls the log (and stops the terminal from scrolling
+        its own scrollback above the banner). Clicks fall through."""
+        from prompt_toolkit.mouse_events import MouseEventType
+        if mouse_event.event_type == MouseEventType.SCROLL_UP:
+            log["bias"] += 5
+        elif mouse_event.event_type == MouseEventType.SCROLL_DOWN:
+            log["bias"] = max(0, log["bias"] - 5)
+        else:
+            return NotImplemented
+        app.invalidate()
+        return None
+
+    _log_control.mouse_handler = _log_mouse
+
     log_window = Window(
-        content=FormattedTextControl(text=_log_formatted, show_cursor=False, get_cursor_position=_log_cursor),
+        content=_log_control,
         wrap_lines=True,
     )
     status_window = Window(
@@ -649,7 +632,12 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
         input_row,
         _box_row("╰", "╯"),
     ])
-    app = Application(layout=Layout(layout), key_bindings=kb, style=REPL_STYLE, full_screen=True)
+    app = Application(
+        layout=Layout(layout), key_bindings=kb, style=REPL_STYLE, full_screen=True,
+        # mouse reporting on: the wheel scrolls the log instead of the terminal
+        # dragging the whole alternate screen into its scrollback.
+        mouse_support=True,
+    )
 
     def _poke():
         while True:

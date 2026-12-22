@@ -29,12 +29,16 @@ OpenAI-compatible API. Default model `muse-glimmer-1.5:30b-q4_K` via Ollama
   at runtime — that's what `constraints/py39.txt` pins; bump it only from a
   proven matrix. `~/.local/bin/taca` currently points at the installed copy,
   *not* the dev `.venv`.
-- **Approvals**: destructive tools ask at the prompt — options rendered with
-  `❯` marker, **↑/↓ switch in the input field**, Enter commits (default Yes)
-  or type an instruction → denial carries it to the model. `/auto`, `/ask`,
-  `/help`, `/tools` apply *instantly* even mid-task or mid-approval
-  (`INSTANT_SLASH`); `/auto` during a pending approval also resolves the
-  current one as Yes.
+- **Approvals**: destructive tools ask at the prompt — options rendered above
+  the box with `❯` marker, **↑/↓ switch the selection only (nothing is typed
+  into the field)**; Enter on an empty field commits the highlighted option
+  (default Yes) or typing an instruction denies with it carried to the model.
+  `/auto`, `/ask`, `/help`, `/tools` apply *instantly* even mid-task or
+  mid-approval (`INSTANT_SLASH`); `/auto` during a pending approval also
+  resolves the current one as Yes.
+- **Mouse**: `mouse_support=True` — the wheel scrolls the log
+  (`_log_mouse`, ±5 lines/notch) instead of the terminal scrolling its own
+  scrollback above the pinned banner.
 - **Status area** (sits *above* the input box): spinner+timer while working,
   approval menu when pending, and queued items (`queued (N) — runs after …`)
   right above the box while something is queued.
