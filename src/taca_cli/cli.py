@@ -584,7 +584,6 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
                     open(os.path.expanduser("~/.taca/frags-dump.json"), "w").write(_json.dumps({"span": hi, "frags": dump}))
                 except Exception:
                     pass
-                _mouse_trace("apply ok frags=%d" % len(result))
                 return result
             except Exception as exc:
                 _mouse_trace("apply FAILED %r" % (exc,))

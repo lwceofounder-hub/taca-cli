@@ -438,8 +438,13 @@ class Agent:
                     dlog("agent", "empty response (attempt %d/%d)" % (attempt, MAX_RETRIES))
                     if self._empty_streak >= 2:
                         dlog("agent", "bouncing the model after %d empty responses" % self._empty_streak)
-                        time.sleep(2)
+                        time.sleep(1)
+                        # unload + wait through the reload, then re-ensure the
+                        # 16k context: a fresh default load serves 4096, which
+                        # chokes the very prompt that wedged things.
                         self.unload_model()
+                        time.sleep(1)
+                        self._ensure_context_now()
                         continue  # don't consume an attempt on a dead session
                     time.sleep(min(2 * attempt, 6))
                 self.console.print(
