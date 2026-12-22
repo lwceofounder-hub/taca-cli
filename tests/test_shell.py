@@ -39,3 +39,17 @@ def test_empty_command_rejected(tmp_path):
 def test_cwd_jailed(tmp_path):
     with pytest.raises(ToolError):
         shell.run_shell(tmp_path, "ls", cwd="/etc")
+
+from taca_cli.tools.shell import ensure_workdir_only
+
+
+def test_ensure_workdir_only(tmp_path):
+    work = str(tmp_path)
+    assert ensure_workdir_only(work, "echo hi > out.txt") is None
+    assert ensure_workdir_only(work, "cat /etc/hosts") is None  # reads allowed
+    assert ensure_workdir_only(work, "mkdir -p sub/deep && touch sub/deep/f") is None
+    for bad in ("echo hi > /tmp/out.txt", "rm -rf ~/Documents", "mv build ~/",
+                "cp a /etc/hosts.bak", "tee /etc/nope < in"):
+        import pytest
+        with pytest.raises(ToolError):
+            ensure_workdir_only(work, bad)

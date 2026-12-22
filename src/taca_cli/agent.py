@@ -567,6 +567,16 @@ class Agent:
         except ValueError as exc:
             return json.dumps({"error": f"Malformed tool arguments: {exc}; resend valid JSON arguments."})
 
+        if spec.name == "run_shell" and self.approval == "auto":
+            # nobody previews commands in auto mode — enforce workspace-only
+            # writes (in ask mode the user explicitly approves the preview).
+            from .tools.shell import ensure_workdir_only
+            try:
+                ensure_workdir_only(self.workspace, json.loads(raw_args or "{}").get("command", ""))
+            except ToolError as exc:
+                return json.dumps({"error": str(exc)})
+            except Exception:
+                return json.dumps({"error": "Malformed command for run_shell."})
         if spec.destructive and self.approval == "ask" and not self.trust_session:
             decision = self._request_approval(spec, args)
             if decision == "always":
