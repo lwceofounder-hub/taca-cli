@@ -29,7 +29,7 @@ from .config import TacaConfig
 from .tools import OPENAI_TOOL_SPECS, TOOLS_BY_NAME
 from .tools.base import ToolError, truncate
 
-MAX_RETRIES = 3
+MAX_RETRIES = 5
 MAX_TOOL_RESULT_CHARS = 30_000
 RETRYABLE = (APIConnectionError, APITimeoutError, RateLimitError)
 
@@ -311,8 +311,11 @@ class Agent:
                 last_exc = exc
                 lowered = str(exc).lower()
                 if "function_calls" in lowered or "wrapper" in lowered:
-                    # Backend rejected the model's tool-call encoding; retrying
-                    # the identical request is useless, so change the context.
+                    # The engine's tool-call parser rejected the model's
+                    # encoding; retry the identical request is useless, so
+                    # change the context and carry the server's message.
+                    self._last_parse_error = str(exc)
+                    time.sleep(min(1 * attempt, 3))
                     self._tool_parse_nudge()
                     continue
                 self.console.print(
