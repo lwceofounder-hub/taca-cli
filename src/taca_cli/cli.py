@@ -28,7 +28,10 @@ from rich.console import Console
 from rich.panel import Panel
 
 from . import __version__
-from .agent import Agent, load_session, save_session, session_path
+from .agent import (
+    Agent, list_sessions, load_session, load_session_from_path,
+    named_session_path, save_session, save_session_named, session_path,
+)
 from .config import TacaConfig
 from .tools.base import truncate
 
@@ -48,6 +51,8 @@ SLASH_COMMANDS = {
     "/ask": "require confirmation again",
     "/continue": "resume a paused task after a declined action",
     "/compact": "summarize history to reclaim context",
+    "/session <name>": "save the session now (with a name → named snapshot)",
+    "/resume [name|n]": "list saved sessions, or resume one into the live session",
     "/unload": "ask Ollama to free the model's RAM now",
     "/clear": "wipe conversation history",
     "/tools": "list tools",
@@ -166,6 +171,10 @@ def main(
     new_session: bool = typer.Option(
         False, "--new", help="Start with a fresh conversation (don't resume the saved one)."
     ),
+    resume_name: str = typer.Option(
+        None, "--resume", "-r",
+        help="Resume a named snapshot made with /session <name> (wins over the autosave).",
+    ),
 ) -> None:
     if version:
         console.print(f"taca {__version__}")
@@ -204,6 +213,21 @@ def main(
     if not first_message and not sys.stdin.isatty():
         first_message = sys.stdin.read().strip()  # piped input: one-shot mode
 
+    # --resume <name>: restore a named snapshot before anything else runs.
+    if resume_name:
+        from .agent import load_session_from_path, named_session_path
+        try:
+            snapshot = named_session_path(resume_name)
+        except ValueError as exc:
+            console.print(f"[red]{exc}[/red]")
+            raise typer.Exit(1)
+        if not snapshot.is_file():
+            console.print(f"[red]No saved session named '{resume_name}' ({snapshot}).[/red] "
+                          "Save one with /session <name>.")
+            raise typer.Exit(1)
+        count = load_session_from_path(agent, snapshot)
+        console.print(f"[green]Resumed '{resume_name}' — {count} messages in context.[/green]")
+
     if first_message:
         try:
             run_task_chain(agent, config, first_message)
@@ -212,7 +236,7 @@ def main(
         _exit_unload(agent, config)
         return
 
-    _repl(agent, config, new_session=new_session)
+    _repl(agent, config, new_session=new_session, resume_loaded=bool(resume_name))
 
 
 def run_btw(agent: Agent, config: TacaConfig, question: str, client=None) -> None:
@@ -284,7 +308,8 @@ def run_task_chain(agent: Agent, config: TacaConfig, text: str, console=None) ->
     return exit_flag
 
 
-def _repl(agent: Agent, config: TacaConfig, new_session: bool = False) -> None:
+def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
+          resume_loaded: bool = False) -> None:
     """Claude-Code-style full-screen interface.
 
     Structurally pinned layout inside an Application: the agent log
@@ -293,6 +318,7 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False) -> None:
     """
     from prompt_toolkit.application import Application
     from prompt_toolkit.buffer import Buffer
+    from prompt_toolkit.data_structures import Point
     from prompt_toolkit.formatted_text import ANSI
     from prompt_toolkit.filters import has_completions
     from prompt_toolkit.layout import HSplit, VSplit, Window, FormattedTextControl, Layout
@@ -317,9 +343,9 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False) -> None:
             if not s:
                 return
             text = log["text"] + s
-            if len(text) > 400_000:
-                cut = text.find("\n", len(text) - 400_000)
-                text = text[cut + 1:] if cut != -1 else text[-350_000:]
+            if len(text) > 800_000:
+                cut = text.find("\n", len(text) - 800_000)
+                text = text[cut + 1:] if cut != -1 else text[-700_000:]
             log["text"] = text
             app.invalidate()
 
@@ -523,14 +549,21 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False) -> None:
             t = t.replace(SPKR_MARKER, frame)
         return ANSI(t) if t else ""
 
+    def _log_cursor():
+        """Scroll drives off the logical cursor position: anchored to the last
+        line for auto-scroll; PgUp moves the anchor up by the bias amount.
+        (Window.get_vertical_scroll is never consulted in the wrapped path.)"""
+        text = log["text"]
+        if not text:
+            return Point(x=0, y=0)
+        last = max(0, text.count("\n") + (0 if text.endswith("\n") else 1) - 1)
+        if log["bias"] > 0:
+            return Point(x=0, y=max(0, last - log["bias"]))
+        return Point(x=0, y=last)
+
     log_window = Window(
-        content=FormattedTextControl(
-            text=lambda: _log_formatted(),
-            show_cursor=False,
-        ),
+        content=FormattedTextControl(text=_log_formatted, show_cursor=False, get_cursor_position=_log_cursor),
         wrap_lines=True,
-        # stick to the newest output, minus the user's scroll-up offset
-        get_vertical_scroll=lambda wi, cursor, height: max(0, max(0, wi.ui_content.line_count - height) - log["bias"]),
     )
     status_window = Window(
         content=FormattedTextControl(text=status_control_text, show_cursor=False),
@@ -609,7 +642,9 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False) -> None:
         )
     )
 
-    if config.autosave_session and not state.get("fresh"):
+    # A /resume <name> via the --resume flag already replaced the context in
+    # main(); don't clobber it with the workspace autosave here.
+    if config.autosave_session and not state.get("fresh") and not resume_loaded:
         resumed = load_session(agent)
         if resumed > 1:
             sink_console.print(
@@ -637,17 +672,89 @@ def _handle_slash(agent: Agent, config: TacaConfig, line: str, console=None) -> 
     if command in ("/exit", "/quit"):
         console.print("[dim]bye.[/dim]")
         return True
-    if command == "/clear":
-        agent.clear()
-        if config.autosave_session:
-            save_session(agent)  # persisted session reflects the wipe
-    elif command == "/compact":
+    if command == "/compact":
         if agent.busy:
             console.print("[yellow]Busy — compaction queued instead of run now.[/yellow]")
             agent.compact()
         else:
             agent.compact()
         _idle_unload(agent, config)
+    elif command == "/session":
+        if argument:
+            try:
+                path = save_session_named(agent, argument)
+                console.print(f"[green]Snapshot saved as '{argument}' → {path}[/green]")
+            except ValueError as exc:
+                console.print(f"[red]{exc}[/red]")
+        else:
+            console.print(f"[green]Session saved → {session_path(agent.workspace)}[/green]")
+        save_session(agent)  # keep the workspace autosave current too
+    elif command == "/resume":
+        from pathlib import Path as _Path
+
+        if agent.busy or agent._approval_pending is not None:
+            console.print("[yellow]Finish or cancel the current task before resuming another session.[/yellow]")
+        elif not argument:
+            sessions = list_sessions()
+            if not sessions:
+                console.print("[yellow]No saved sessions yet — /session <name> creates one.[/yellow]")
+            else:
+                console.print("[cyan]Saved sessions:[/cyan]")
+                current = session_path(agent.workspace)
+                for i, sess in enumerate(sessions, 1):
+                    label = sess["name"] or sess["workspace"]
+                    marker = " ←live" if _Path(sess["path"]) == current else ""
+                    console.print(
+                        f"  {i}. [cyan]{label}[/cyan][dim] · {sess['saved_at'][:16]} "
+                        f"· {sess['messages']} msgs{marker}[/dim]"
+                    )
+                console.print("[dim]resume with: /resume <number> or /resume <name>[/dim]")
+        else:
+            target = None
+            if argument.isdigit():
+                sessions = list_sessions()
+                if 1 <= int(argument) <= len(sessions):
+                    target = sessions[int(argument) - 1]["path"]
+            if target is None:
+                try:
+                    candidate = named_session_path(argument)
+                except ValueError:
+                    console.print(f"[red]Bad session name: {argument}[/red]")
+                    candidate = None
+                if candidate is not None and candidate.is_file():
+                    target = candidate
+            if target is None:
+                console.print(f"[red]No saved session matches '{argument}'.[/red] Try /resume (list).")
+            else:
+                count = load_session_from_path(agent, target)
+                if count <= 0:
+                    console.print(f"[red]Could not resume {_Path(target)}[/red]")
+                else:
+                    console.print(
+                        f"[green]Resumed '{_Path(target).stem}' — {count} messages now in "
+                        "context. The live session autosaves on exit overwrites the "
+                        "workspace slot; named snapshots stay until re-saved.[/green]"
+                    )
+    elif command == "/clear":
+        agent.clear()
+        removed = []
+        path = session_path(agent.workspace)
+        if path.is_file():
+            path.unlink()
+            removed.append("this workspace's autosave")
+        try:
+            for named in path.parent.glob("named-*.json"):
+                named.unlink()
+                removed.append("named snapshots")
+        except (OSError, ValueError):
+            pass
+        if removed:
+            console.print(
+                "[dim]" + ", ".join(sorted(set(removed))) + " removed — nothing of the "
+                "current session resumes next start.[/dim]"
+            )
+        if config.autosave_session:
+            save_session(agent)  # persists the emptiness so /clear sticks
     elif command in ("/model", "/models"):
         if command == "/models" or not argument:
             models = agent.list_models()

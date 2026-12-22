@@ -108,3 +108,75 @@ def test_clear_wipes_persisted_session(tmp_path, monkeypatch):
     count = load_session(fresh)
     assert count == 1  # only the system prompt remains
     assert all(m.get("role") != "user" for m in fresh.messages)
+
+
+def test_named_session_roundtrip_and_list(tmp_path, monkeypatch):
+    monkeypatch.setenv("TACA_HOME", str(tmp_path / "home"))
+    from taca_cli.agent import (
+        list_sessions, load_session, load_session_from_path,
+        named_session_path, save_session, save_session_named,
+    )
+
+    agent = Agent(TacaConfig(), Console(), workspace=tmp_path)
+    agent.ensure_system()
+    agent.messages.append({"role": "user", "content": "snapshot me"})
+
+    path = save_session_named(agent, "My Topic!")
+    assert path.name == "named-my-topic.json"
+    assert path.is_file()
+
+    sessions = list_sessions()
+    entry = next(s for s in sessions if s["name"] == "My Topic!")
+    assert entry["messages"] == 2
+
+    fresh = Agent(TacaConfig(), Console(), workspace=tmp_path)
+    fresh.ensure_system()
+    count = load_session_from_path(fresh, path)
+    assert count == 2
+    assert fresh.messages[-1]["content"] == "snapshot me"
+
+    # bad name is rejected
+    import pytest
+    with pytest.raises(ValueError):
+        named_session_path("   ")
+
+
+def test_resume_replaces_queue_and_model(tmp_path, monkeypatch):
+    monkeypatch.setenv("TACA_HOME", str(tmp_path / "home"))
+    from taca_cli.agent import (
+        load_session_from_path, named_session_path, save_session_named
+    )
+
+    agent = Agent(TacaConfig(), Console(), workspace=tmp_path)
+    agent.ensure_system()
+    agent.queue_input("old queued thing")
+    agent.model = "some-other-model"
+    save_session_named(agent, "withqueue")
+
+    fresh = Agent(TacaConfig(), Console(), workspace=tmp_path)
+    fresh.ensure_system()
+    fresh.queue_input("stale queue item")
+    load_session_from_path(fresh, named_session_path("withqueue"))
+    assert fresh.pop_queued() == "old queued thing"  # stale item was dropped
+    assert fresh.model == "some-other-model"
+
+
+def test_clear_deletes_session_files(tmp_path, monkeypatch):
+    monkeypatch.setenv("TACA_HOME", str(tmp_path / "home"))
+    from taca_cli.agent import (
+        list_sessions, load_session, save_session, save_session_named, session_path,
+    )
+
+    agent = Agent(TacaConfig(), Console(), workspace=tmp_path)
+    agent.ensure_system()
+    save_session(agent)
+    save_session_named(agent, "keep-me")
+
+    agent.clear()
+    session_path(agent.workspace).unlink(missing_ok=True)
+    for named in session_path(agent.workspace).parent.glob("named-*.json"):
+        named.unlink()
+
+    fresh = Agent(TacaConfig(), Console(), workspace=tmp_path)
+    assert load_session(fresh) == 0
+    assert list_sessions() == []

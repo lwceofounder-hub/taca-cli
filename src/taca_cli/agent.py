@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import json
 import hashlib
+import os
+import re
 import threading
 import time
 import urllib.request
@@ -89,6 +91,74 @@ def save_session(agent: "Agent") -> None:
         )
     except Exception:
         pass  # best-effort persistence
+
+
+def _sessions_base() -> Path:
+    base = Path(os.environ.get("TACA_HOME", str(Path.home() / ".taca"))).expanduser() / "sessions"
+    base.mkdir(parents=True, exist_ok=True)
+    return base
+
+
+def named_session_path(name: str) -> Path:
+    """Named snapshot path for /session <name> (shared across workspaces)."""
+    safe = re.sub(r"[^A-Za-z0-9_-]+", "-", name).strip("-").lower()
+    if not safe:
+        raise ValueError("Session name needs at least one letter, digit, - or _")
+    return _sessions_base() / f"named-{safe}.json"
+
+
+def save_session_named(agent: "Agent", name: str) -> Path:
+    """Explicit /session <name> snapshot of the live conversation."""
+    path = named_session_path(name)
+    payload = {
+        "saved_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "name": name,
+        "workspace": str(agent.workspace),
+        "model": agent.model,
+        "messages": agent.messages,
+        "queue": list(agent._queue),
+    }
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    return path
+
+
+def list_sessions() -> list[dict]:
+    """All saved session files, newest first: workspace autosaves + named."""
+    out = []
+    base = _sessions_base()
+    for p in sorted(base.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True):
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        out.append({
+            "path": p,
+            "name": str(data.get("name") or ""),
+            "workspace": str(data.get("workspace") or ""),
+            "saved_at": str(data.get("saved_at") or ""),
+            "messages": len(data.get("messages") or []),
+        })
+    return out
+
+
+def load_session_from_path(agent: "Agent", path) -> int:
+    """Restore any saved session file into the live agent; returns msg count."""
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        messages = data.get("messages") or []
+        if not isinstance(messages, list):
+            return 0
+        agent._queue.clear()
+        for item in data.get("queue") or []:
+            agent._queue.append(str(item))
+        agent.messages = messages
+        if isinstance(data.get("model"), str) and data["model"]:
+            agent.model = data["model"]
+        agent._repair_tool_pairs()
+        agent.ensure_system()
+        return len(agent.messages)
+    except Exception:
+        return 0
 
 
 def load_session(agent: "Agent") -> int:
