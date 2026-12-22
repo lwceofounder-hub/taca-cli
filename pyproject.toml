@@ -1,0 +1,36 @@
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[project]
+name = "taca-cli"
+version = "0.1.0"
+description = "Claude-Code-style agentic coding CLI backed by local models via an OpenAI-compatible API (Ollama, LM Studio, vLLM)."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "Taca" }]
+keywords = ["agent", "cli", "ollama", "llm", "coding-assistant"]
+dependencies = [
+    "typer>=0.12",
+    "click>=8.1",
+    "rich>=13.5",
+    "openai>=1.35",
+    "ddgs>=9.0",
+    "prompt_toolkit>=3.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.scripts]
+taca = "taca_cli.cli:app"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/taca_cli"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

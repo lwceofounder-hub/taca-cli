@@ -1,0 +1,682 @@
+"""taca CLI: interactive REPL plus one-shot mode.
+
+Claude-Code-style interaction: prompt_toolkit owns a live input field at the
+bottom for the whole session (with autocomplete and wrapping); the agent runs
+in a worker thread and streams above the field; approvals are answered right
+at the prompt (1 / 2 / 3 or an instruction); anything typed while working is
+queued and runs afterwards.
+"""
+
+from __future__ import annotations
+
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Callable
+
+import typer
+from prompt_toolkit import PromptSession
+from prompt_toolkit.completion import Completer, Completion
+from prompt_toolkit.key_binding import KeyBindings
+from prompt_toolkit.patch_stdout import patch_stdout
+from prompt_toolkit.styles import Style as PromptStyle
+from rich.console import Console
+from rich.panel import Panel
+
+from . import __version__
+from .agent import Agent, load_session, save_session, session_path
+from .config import TacaConfig
+from .tools.base import truncate
+
+app = typer.Typer(
+    name="taca",
+    help="Agentic coding assistant backed by local models (OpenAI-compatible API).",
+    add_completion=False,
+)
+console = Console()
+
+SLASH_COMMANDS = {
+    "/help": "show all commands",
+    "/btw <question>": "ask a side question; answer stays out of the task's context",
+    "/model <name>": "show or switch the model",
+    "/models": "list models from the server",
+    "/auto": "enable auto-approval of destructive actions",
+    "/ask": "require confirmation again",
+    "/continue": "resume a paused task after a declined action",
+    "/compact": "summarize history to reclaim context",
+    "/unload": "ask Ollama to free the model's RAM now",
+    "/clear": "wipe conversation history",
+    "/tools": "list tools",
+    "/exit": "quit (Ctrl+D also works)",
+}
+# Slash commands that may block (model calls); they run in the worker too.
+WORKER_SLASH = {"/continue", "/compact"}
+
+
+class SlashCompleter(Completer):
+    """Claude-Code-style popup: typing a slash prefix lists matching commands."""
+
+    def get_completions(self, document, complete_event):
+        text = document.text_before_cursor
+        if not text.startswith("/"):
+            return
+        for cmd, desc in SLASH_COMMANDS.items():
+            if cmd.split()[0].startswith(text):
+                insert = cmd + " " if " " in cmd else cmd  # "/model " leaves room for the name
+                yield Completion(
+                    insert,
+                    start_position=-len(text),
+                    display=cmd,
+                    display_meta=desc,
+                )
+
+
+# High-contrast autocomplete styling: the highlighted suggestion is bold
+# black-on-cyan in every terminal (prompt_toolkit's default is too subtle).
+REPL_STYLE = PromptStyle.from_dict({
+    "completion-menu": "bg:#1e1e1e",
+    "completion-menu.completion": "fg:#e5e5e5 bg:#1e1e1e",
+    "completion-menu.completion.current": "fg:#000000 bg:cyan bold",
+    "completion-menu.meta.completion": "fg:#909090 bg:#1e1e1e",
+    "completion-menu.meta.completion.current": "fg:#000000 bg:cyan",
+    "status-idle": "fg:#808080",
+    "status-busy": "fg:#ffd787",
+    "border": "fg:#6a6a6a",
+    "caret": "fg:#e5e5e5 bold",
+    "approval-hint": "fg:ansiyellow",
+    "approval-selected": "fg:#000000 bg:cyan bold",
+    "approval": "fg:#e5e5e5",
+})
+
+
+APPROVAL_CHOICES = ("1. Yes", "2. Yes, don't ask again this session", "3. No")
+SPINNER_FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+
+
+def _make_repl_kb(agent: Agent) -> KeyBindings:
+    """Enter commits (with completion support); while an approval is pending,
+    ↑/↓ switch the choices inside the input field itself, Claude-style."""
+    from prompt_toolkit.filters import Condition
+
+    kb = KeyBindings()
+    pending_filter = Condition(lambda: agent._approval_pending is not None)
+
+    @kb.add("enter")
+    def _(event):
+        buffer = event.current_buffer
+        state = buffer.complete_state
+        if state is not None and state.completions and state.current_completion is not None:
+            buffer.apply_completion(state.current_completion)
+        buffer.validate_and_handle()
+
+    def _select(event, direction: int) -> None:
+        pending = agent._approval_pending
+        current = pending.get("sel")
+        if current is None:
+            idx = 0 if direction > 0 else len(APPROVAL_CHOICES) - 1
+        else:
+            idx = min(len(APPROVAL_CHOICES) - 1, current + 1) if direction > 0 else max(0, current - 1)
+        pending["sel"] = idx
+        buffer = event.current_buffer
+        buffer.text = APPROVAL_CHOICES[idx]
+        buffer.cursor_position = len(buffer.text)
+
+    @kb.add("up", filter=pending_filter)
+    def _(event):
+        _select(event, -1)
+
+    @kb.add("down", filter=pending_filter)
+    def _(event):
+        _select(event, +1)
+
+    return kb
+
+
+@app.command()
+def main(
+    prompt: list[str] = typer.Argument(
+        None,
+        help="One-shot task (e.g. `taca \"fix build\"`). Omit for the interactive REPL.",
+    ),
+    model: str = typer.Option(None, "--model", "-m", help="Model name (overrides config)."),
+    base_url: str = typer.Option(None, "--base-url", help="OpenAI-compatible API base URL."),
+    yes: bool = typer.Option(
+        False, "--yes", "-y", "--auto", help="Auto-approve destructive actions (no confirmation)."
+    ),
+    max_turns: int = typer.Option(None, "--max-turns", help="Max agent turns per request."),
+    workspace: Path = typer.Option(
+        None, "--workspace", "-C", help="Working directory to jail tools into (default: cwd)."
+    ),
+    version: bool = typer.Option(False, "--version", help="Print version and exit."),
+    new_session: bool = typer.Option(
+        False, "--new", help="Start with a fresh conversation (don't resume the saved one)."
+    ),
+) -> None:
+    if version:
+        console.print(f"taca {__version__}")
+        raise typer.Exit()
+
+    config = TacaConfig.from_file()
+    if model:
+        config.model = model
+    if base_url:
+        config.base_url = base_url
+    if yes:
+        config.approval_mode = "auto"
+    if max_turns:
+        config.max_turns = max_turns
+    config.validate()
+
+    try:
+        workdir = (workspace or Path.cwd()).resolve()
+    except FileNotFoundError:
+        # The shell's directory was deleted; recover instead of crashing out.
+        workdir = Path.home().resolve()
+        console.print(
+            "[yellow]The current directory no longer exists — starting taca in "
+            f"{workdir} instead. `cd` to your project and ask again if needed.[/yellow]"
+        )
+    if not workdir.is_dir():
+        console.print(f"[red]Workspace is not a directory: {workdir}[/red]")
+        raise typer.Exit(1)
+
+    agent = Agent(config, console, workspace=workdir)
+    agent.ensure_system()
+    _start_unload_watchdog(agent, config)
+    _install_death_handlers(agent)
+
+    first_message = " ".join(prompt) if prompt else ""
+    if not first_message and not sys.stdin.isatty():
+        first_message = sys.stdin.read().strip()  # piped input: one-shot mode
+
+    if first_message:
+        try:
+            run_task_chain(agent, config, first_message)
+        except KeyboardInterrupt:
+            console.print("\n[yellow]Interrupted.[/yellow]")
+        _exit_unload(agent, config)
+        return
+
+    _repl(agent, config, new_session=new_session)
+
+
+def run_btw(agent: Agent, config: TacaConfig, question: str, client=None) -> None:
+    """Answer a quick side question in a throwaway context.
+
+    Runs in its own thread while the agent works; the answer never enters the
+    main conversation, so the running task is not interrupted or confused.
+    """
+    from openai import OpenAI
+
+    console = agent.console
+    client = client or OpenAI(base_url=config.base_url, api_key=config.api_key, timeout=180)
+    console.print(f"[cyan]⏺ btw[/cyan] {truncate(question, 120)}")
+    try:
+        messages = [
+            {
+                "role": "system",
+                "content": "You answer quick side questions briefly and practically "
+                           "(a few sentences at most). You have no tools and no memory "
+                           "of any ongoing task.",
+            },
+            {"role": "user", "content": question},
+        ]
+        stream = client.chat.completions.create(model=agent.model, messages=messages, stream=True)
+        parts = []
+        for event in stream:
+            if not event.choices:
+                continue
+            delta = event.choices[0].delta
+            if delta is not None and delta.content:
+                parts.append(delta.content)
+                console.print(delta.content, end="", highlight=False, soft_wrap=True)
+        console.print()
+        console.print("[dim]⏺ btw done — answer kept out of the main context[/dim]")
+    except Exception as exc:
+        console.print(f"[red]btw failed: {type(exc).__name__}: {truncate(str(exc), 200)}[/red]")
+
+
+def run_task_chain(agent: Agent, config: TacaConfig, text: str, console=None) -> bool:
+    """Run a task, then everything queued behind it. True => tell caller to exit.
+
+    Slash commands in the queue are executed inline; paused tasks (declined
+    actions) freeze the chain and leave the remaining queue untouched.
+    """
+    console = console or agent.console
+    exit_flag = False
+    try:
+        while text:
+            if text.startswith("/"):
+                exit_flag = _handle_slash(agent, config, text, console=console)
+                if exit_flag:
+                    break
+                if agent._approval_pending is not None:
+                    break  # waiting for the user at the prompt
+                text = agent.pop_queued()
+                continue
+            if not agent.busy:
+                agent.run(text)
+                _idle_unload(agent, config)
+            if agent.awaiting_continue:
+                text = None  # paused: keep the queue for /continue
+                break
+            text = agent.pop_queued()
+    except Exception as exc:
+        console.print(f"[red]Task failed: {type(exc).__name__}: {truncate(str(exc), 300)}[/red]")
+        _idle_unload(agent, config)
+    if config.autosave_session:
+        save_session(agent)
+    return exit_flag
+
+
+def _repl(agent: Agent, config: TacaConfig, new_session: bool = False) -> None:
+    """Claude-Code-style full-screen interface.
+
+    Structurally pinned layout inside an Application: the agent log
+    (auto-scrolling, page-scrollable) fills the space, the status line and the
+    input field sit at the very bottom edge of the terminal — resize-proof.
+    """
+    from prompt_toolkit.application import Application
+    from prompt_toolkit.buffer import Buffer
+    from prompt_toolkit.formatted_text import ANSI
+    from prompt_toolkit.layout import HSplit, VSplit, Window, FormattedTextControl, Layout
+    from prompt_toolkit.layout.controls import BufferControl
+    from prompt_toolkit.layout.dimension import Dimension as D
+    from prompt_toolkit.filters import Condition
+
+    real_console = console
+    try:
+        cols = os.get_terminal_size().columns
+    except OSError:
+        cols = 80
+
+    log = {"text": "", "bias": 0}
+    state = {"thread": None, "exit": False, "last_ctrlc": 0.0, "fresh": new_session}
+
+    class LogSink:
+        """file-like sink: everything rich prints lands in the agent log."""
+
+        def write(self, s):
+            if not s:
+                return
+            text = log["text"] + s
+            if len(text) > 400_000:
+                cut = text.find("\n", len(text) - 400_000)
+                text = text[cut + 1:] if cut != -1 else text[-350_000:]
+            log["text"] = text
+            app.invalidate()
+
+        def flush(self):
+            pass
+
+        def isatty(self):
+            return True
+
+    sink = LogSink()
+    sink_console = Console(file=sink, force_terminal=True, color_system="256", width=cols)
+    agent.console = sink_console
+
+    def is_busy() -> bool:
+        thread = state["thread"]
+        return agent.busy or (thread is not None and thread.is_alive())
+
+    def status_control_text():
+        pending = agent._approval_pending
+        if pending is not None:
+            out = [("class:approval-hint",
+                    "⏸ awaiting approval — ↑/↓ switch · Enter confirms (default Yes) · or type an instruction\n")]
+            sel = pending.get("sel")
+            sel = 0 if sel is None else max(0, min(sel, len(APPROVAL_CHOICES) - 1))
+            for i, choice in enumerate(APPROVAL_CHOICES):
+                style = "class:approval-selected" if i == sel else "class:approval"
+                marker = "❯ " if i == sel else "  "
+                out.append((style, f"{marker}{choice}\n"))
+            return out
+        if is_busy():
+            frame = SPINNER_FRAMES[int(time.monotonic() * 10) % len(SPINNER_FRAMES)]
+            return [("class:status-busy", f"{frame} {agent.working_label()}")]
+        return [("class:status-idle", f"⏵ idle — model {agent.model} · /help · type freely even while working")]
+
+    # NOTE: on_accept is referenced by name; it's defined right after and
+    # resolved when the accept handler first fires.
+    input_buffer = Buffer(
+        completer=SlashCompleter(),
+        complete_while_typing=True,
+        multiline=False,
+        accept_handler=lambda buffer: on_accept(buffer),
+    )
+
+    def on_accept(buffer) -> None:
+        user_input = buffer.document.text.strip()
+        buffer.reset()
+        pending = agent._approval_pending
+        if not user_input and pending is None:
+            return
+        cmd = user_input.split()[0] if user_input else ""
+        if cmd in ("/exit", "/quit"):
+            if agent._approval_pending is not None:
+                agent.deny_pending()
+            agent.cancel_requested.set()
+            state["exit"] = True
+            app.exit()
+            return
+        if cmd == "/btw":
+            parts = user_input.split(maxsplit=1)
+            if len(parts) < 2:
+                sink_console.print("[yellow]Usage: /btw <question>[/yellow]")
+                return
+            question = parts[1].strip()
+            thread = threading.Thread(
+                target=lambda: run_btw(agent, config, question), daemon=True
+            )
+            thread.start()
+            return
+        if pending is not None:
+            agent.resolve_approval(user_input)  # empty Enter = Yes by default
+            return
+        if is_busy():
+            agent.queue_input(user_input)
+            sink_console.print(f"[dim]✓ queued: {user_input}[/dim]")
+            return
+        if user_input.startswith("/") and cmd not in WORKER_SLASH:
+            if _handle_slash(agent, config, user_input, console=sink_console):
+                state["exit"] = True
+                app.exit()
+            return
+
+        def run():
+            state["exit"] = run_task_chain(agent, config, text=user_input, console=sink_console) or state["exit"]
+            state["thread"] = None
+            app.invalidate()
+
+        thread = threading.Thread(target=run, daemon=True)
+        state["thread"] = thread
+        thread.start()
+
+    kb = KeyBindings()
+
+    @kb.add("enter", eager=True)
+    @kb.add("c-m", eager=True)
+    def _(event):
+        buffer = event.current_buffer
+        comp = buffer.complete_state
+        if comp is not None and comp.completions and comp.current_completion is not None:
+            buffer.apply_completion(comp.current_completion)
+        buffer.validate_and_handle()
+
+    @kb.add("up", filter=Condition(lambda: agent._approval_pending is not None))
+    @kb.add("down", filter=Condition(lambda: agent._approval_pending is not None))
+    def _(event):
+        direction = 1 if event.key_sequence[-1].key == "down" else -1
+        pending = agent._approval_pending
+        current = pending.get("sel")
+        if current is None:
+            idx = 0 if direction > 0 else len(APPROVAL_CHOICES) - 1
+        else:
+            idx = min(len(APPROVAL_CHOICES) - 1, current + 1) if direction > 0 else max(0, current - 1)
+        pending["sel"] = idx
+        buffer = event.current_buffer
+        buffer.text = APPROVAL_CHOICES[idx]
+        buffer.cursor_position = len(buffer.text)
+
+    def _row_step() -> int:
+        try:
+            return max(1, os.get_terminal_size().lines - 3)
+        except OSError:
+            return 20
+
+    @kb.add("pageup")
+    def _(event):
+        log["bias"] += _row_step()
+        app.invalidate()
+
+    @kb.add("pagedown")
+    def _(event):
+        log["bias"] = max(0, log["bias"] - _row_step())
+        app.invalidate()
+
+    @kb.add("end")
+    def _(event):
+        log["bias"] = 0
+        app.invalidate()
+
+    @kb.add("c-c")
+    def _(event):
+        now = time.monotonic()
+        if is_busy() or agent._approval_pending is not None:
+            agent.cancel_requested.set()
+            if agent._approval_pending is not None:
+                agent.deny_pending()
+            if now - state["last_ctrlc"] < 1.5:
+                state["exit"] = True
+                app.exit()
+                return
+            state["last_ctrlc"] = now
+            sink_console.print("[dim]canceling after the current step — Ctrl+C again to force-exit[/dim]")
+            return
+        state["exit"] = True
+        app.exit()
+
+    @kb.add("c-d", filter=Condition(lambda: not input_buffer.document.text.strip()))
+    def _(event):
+        if is_busy() or agent._approval_pending is not None:
+            agent.cancel_requested.set()
+            if agent._approval_pending is not None:
+                agent.deny_pending()
+            sink_console.print("[yellow]Task still running — Ctrl+C again to force-exit.[/yellow]")
+            return
+        state["exit"] = True
+        app.exit()
+
+    log_window = Window(
+        content=FormattedTextControl(text=lambda: ANSI(log["text"]) if log["text"] else "", show_cursor=False),
+        wrap_lines=True,
+        # stick to the newest output, minus the user's scroll-up offset
+        get_vertical_scroll=lambda wi, cursor, height: max(0, max(0, wi.ui_content.line_count - height) - log["bias"]),
+    )
+    status_window = Window(
+        content=FormattedTextControl(text=status_control_text, show_cursor=False),
+        dont_extend_height=True,  # pinned: never grows, so no drift with log size
+    )
+
+    def _box_row(left: str, right: str) -> VSplit:
+        """One-row horizontal rule with rounded corners (top: ╭─╮, bottom: ╰─╯)."""
+        return VSplit([
+            Window(char=left if left else " ", style="class:border", width=D.exact(1), height=D.exact(1)),
+            Window(char="─", style="class:border", width=D(weight=1), height=D.exact(1)),
+            Window(char=right if right else " ", style="class:border", width=D.exact(1), height=D.exact(1)),
+        ])
+
+    input_window = Window(
+        content=BufferControl(buffer=input_buffer),
+        wrap_lines=True,
+        width=D(weight=1),
+        height=D(min=1),
+    )
+    caret_window = Window(
+        content=FormattedTextControl(text=[("class:caret", "›")], show_cursor=False),
+        width=D.exact(2),
+    )
+
+    def _input_row_height() -> int:
+        """Box height = how many lines the typed text actually wraps to."""
+        try:
+            content = input_window.content.create_content(
+                width=max(4, cols - 5), height=8
+            )
+            return max(1, min(content.line_count, 8))
+        except Exception:
+            return 1
+
+    # Claude-style input box: side rails share the row's full height, so they
+    # stay continuous when long input soft-wraps to extra lines.
+    input_row = VSplit(
+        [
+            Window(char="│", style="class:border", width=D.exact(1)),
+            Window(char=" ", width=D.exact(1)),
+            caret_window,
+            input_window,
+            Window(char="│", style="class:border", width=D.exact(1)),
+        ],
+        # exact height each pass: grows with wrapped input, absorbs nothing else
+        height=lambda: _input_row_height(),
+    )
+    layout = HSplit([
+        log_window,
+        _box_row("╭", "╮"),
+        input_row,
+        _box_row("╰", "╯"),
+        status_window,
+    ])
+    app = Application(layout=Layout(layout), key_bindings=kb, style=REPL_STYLE, full_screen=True)
+
+    def _poke():
+        while True:
+            app.invalidate()
+            time.sleep(0.4)
+
+    threading.Thread(target=_poke, daemon=True).start()
+
+    # banner + guide straight into the log
+    sink_console.print(
+        Panel(
+            "[bold magenta]Taca CLI[/bold magenta] [dim]" + __version__ + "[/dim]\n"
+            f"model [cyan]{agent.model}[/cyan] · approval [magenta]{agent.approval}[/magenta] · "
+            f"workspace [cyan]{agent.workspace}[/cyan]\n"
+            "[dim]/help for commands · type freely while working (it queues) · PgUp/PgDn scrolls[/dim]",
+            border_style="magenta",
+            title="taca",
+        )
+    )
+
+    if config.autosave_session and not state.get("fresh"):
+        resumed = load_session(agent)
+        if resumed > 1:
+            sink_console.print(
+                f"[green]resumed last session — {resumed} messages "
+                f"({session_path(agent.workspace)})[/green]\n"
+                "[dim]/clear starts over; model restored to the saved one.[/dim]"
+            )
+    app.run()  # returns when the exit flag is set
+
+    # alt-screen is restored by prompt_toolkit; final chatter on the real console
+    if config.autosave_session:
+        save_session(agent)
+    if agent.cancel_requested.is_set() and agent._approval_pending is not None:
+        agent.deny_pending()
+    _exit_unload(agent, config)
+    if state["exit"]:
+        real_console.print("[dim]bye.[/dim]")
+
+
+def _handle_slash(agent: Agent, config: TacaConfig, line: str, console=None) -> bool:  # returns True to exit
+    console = console or agent.console
+    parts = line.split(maxsplit=1)
+    command, argument = parts[0].lower(), (parts[1].strip() if len(parts) > 1 else "")
+
+    if command in ("/exit", "/quit"):
+        console.print("[dim]bye.[/dim]")
+        return True
+    if command == "/clear":
+        agent.clear()
+        if config.autosave_session:
+            save_session(agent)  # persisted session reflects the wipe
+    elif command == "/compact":
+        if agent.busy:
+            console.print("[yellow]Busy — compaction queued instead of run now.[/yellow]")
+            agent.compact()
+        else:
+            agent.compact()
+        _idle_unload(agent, config)
+    elif command in ("/model", "/models"):
+        if command == "/models" or not argument:
+            models = agent.list_models()
+            if models:
+                for name in models:
+                    marker = "→" if name == agent.model else " "
+                    console.print(f"  {marker} [cyan]{name}[/cyan]")
+            agent.console.print(f"current: [cyan]{agent.model}[/cyan]")
+        else:
+            agent.set_model(argument)
+    elif command == "/auto":
+        agent.approval = "auto"
+        console.print("[yellow]Auto-approval ON — destructive actions run without confirmation.[/yellow]")
+    elif command == "/ask":
+        agent.approval = "ask"
+        agent.trust_session = False
+        console.print("[green]Confirmations back on — every destructive action will ask.[/green]")
+    elif command == "/continue":
+        agent.resume()
+        _idle_unload(agent, config)
+    elif command == "/unload":
+        agent.unload_model()
+        console.print(f"[green]Asked {agent.model} to release its RAM (Ollama).[/green]")
+    elif command == "/tools":
+        from .tools import TOOLS_BY_NAME
+
+        for name, spec in TOOLS_BY_NAME.items():
+            flag = " [yellow](approval)[/yellow]" if spec.destructive else ""
+            console.print(f"  [cyan]{name}[/cyan]{flag} [dim]— {spec.description}[/dim]")
+    elif command == "/help":
+        _print_help(console)
+    else:
+        console.print(f"[red]Unknown command {command}.[/red] Try /help.")
+    return False
+
+
+def _exit_unload(agent: Agent, config: TacaConfig) -> None:
+    """Ask Ollama to release the model when the CLI leaves."""
+    if config.unload_on_exit:
+        agent.unload_model()
+
+
+def _idle_unload(agent: Agent, config: TacaConfig) -> None:
+    """Release the model after every response (opt-in via config)."""
+    if config.unload_on_idle:
+        agent.unload_model()
+
+
+def _start_unload_watchdog(agent: Agent, config: TacaConfig) -> None:
+    """Companion process: unloads the model even if taca dies unexpectedly."""
+    if not config.unload_on_exit:
+        return
+    src_dir = Path(__import__("taca_cli").__file__).resolve().parent.parent
+    env = {**os.environ, "PYTHONPATH": str(src_dir)}
+    with open(os.devnull, "wb") as devnull:
+        subprocess.Popen(  # noqa: S603 - fixed argv, no shell
+            [sys.executable, "-m", "taca_cli.watchdog", str(os.getpid()), agent.model, config.base_url],
+            env=env,
+            stdout=devnull,
+            stderr=devnull,
+            start_new_session=True,
+        )
+
+
+def _install_death_handlers(agent: Agent) -> None:
+    """kill/closing the terminal still frees the model (SIGKILL covered by watchdog)."""
+
+    def handler(signum, frame):
+        agent.unload_model()
+        os._exit(0)
+
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        try:
+            signal.signal(sig, handler)
+        except (ValueError, OSError, AttributeError):
+            pass
+
+
+def _print_help(console=None) -> None:
+    console = console or agent.console
+    lines = "\n".join(
+        f"  [cyan]{cmd}[/cyan]  [dim]{desc}[/dim]" for cmd, desc in SLASH_COMMANDS.items()
+    )
+    console.print(Panel(lines, border_style="magenta", title="commands"))
+
+
+if __name__ == "__main__":
+    app()

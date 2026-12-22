@@ -1,0 +1,614 @@
+"""The agent loop: streaming chat with multi-turn tool calling.
+
+Runs on a worker thread while prompt_toolkit owns the terminal input; every
+line the user types lands either at the running-task queue or at an approval
+prompt.
+"""
+
+from __future__ import annotations
+
+import json
+import hashlib
+import threading
+import time
+import urllib.request
+from collections import deque
+from pathlib import Path
+from typing import Callable
+
+from openai import APIConnectionError, APIStatusError, APITimeoutError, OpenAI, RateLimitError
+from rich.console import Console
+from rich.panel import Panel
+from rich.progress import BarColumn, Progress, SpinnerColumn, TextColumn
+from rich.prompt import Confirm
+from rich.text import Text
+
+from .config import TacaConfig
+from .tools import OPENAI_TOOL_SPECS, TOOLS_BY_NAME
+from .tools.base import ToolError, truncate
+
+MAX_RETRIES = 3
+MAX_TOOL_RESULT_CHARS = 30_000
+RETRYABLE = (APIConnectionError, APITimeoutError, RateLimitError)
+
+
+def _looks_like_server_error(text: str) -> bool:
+    """Detect in-band errors some backends stream as assistant content."""
+    t = (text or "").strip().lower()
+    return t.startswith("apierror") or t.startswith("error:") or "function_calls wrapper" in t
+
+
+def _fmt_elapsed(seconds: float) -> str:
+    total = int(seconds)
+    hours, rem = divmod(total, 3600)
+    mins, secs = divmod(rem, 60)
+    return f"{hours:02d}:{mins:02d}:{secs:02d}"
+
+
+SYSTEM_PROMPT_TEMPLATE = """\
+You are Taca, an agentic coding assistant running in the terminal. \
+You work on the user's project at {workspace}.
+
+Guidelines:
+- Use the provided tools to inspect and modify files. Paths are workspace-relative.
+- New projects always live in a folder named after the project. Prefer the \
+`create_project` tool when a template fits; for other stacks, create that \
+folder yourself (write paths like `my-project/...`) and never scatter project \
+files in the workspace root.
+- After changes, verify them (run tests via run_shell, or scan_errors).
+- For edits, re-read the target region first and copy `old_string` exactly.
+- Keep prose short; let tools do the talking. Stop when the task is done.\
+"""
+
+
+def system_prompt_for(workspace) -> str:
+    prompt = SYSTEM_PROMPT_TEMPLATE.format(workspace=workspace)
+    return prompt
+
+
+def session_path(workspace: Path) -> Path:
+    """Per-workspace conversation file under ~/.taca/sessions/."""
+    key = hashlib.sha1(str(Path(workspace)).encode()).hexdigest()[:12]
+    base = Path(__import__("os").environ.get("TACA_HOME", Path.home() / ".taca")).expanduser() / "sessions"
+    base.mkdir(parents=True, exist_ok=True)
+    return base / f"{key}.json"
+
+
+def save_session(agent: "Agent") -> None:
+    """Persist the conversation so the next taca run can pick up where we left."""
+    try:
+        payload = {
+            "saved_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "workspace": str(agent.workspace),
+            "model": agent.model,
+            "messages": agent.messages,
+            "queue": list(agent._queue),
+        }
+        session_path(agent.workspace).write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+    except Exception:
+        pass  # best-effort persistence
+
+
+def load_session(agent: "Agent") -> int:
+    """Restore the saved conversation for this workspace; returns message count."""
+    try:
+        path = session_path(agent.workspace)
+        if not path.is_file():
+            return 0
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if data.get("workspace") != str(agent.workspace):
+            return 0
+        messages = data.get("messages") or []
+        if not isinstance(messages, list):
+            return 0
+        agent.messages = messages
+        for item in data.get("queue") or []:
+            agent._queue.append(str(item))
+        if isinstance(data.get("model"), str) and data["model"]:
+            agent.model = data["model"]
+        agent._repair_tool_pairs()
+        agent.ensure_system()
+        return len(agent.messages)
+    except Exception:
+        return 0
+
+
+class Agent:
+    def __init__(
+        self,
+        config: TacaConfig,
+        console: Console,
+        workspace: str | Path | None = None,
+    ) -> None:
+        self.config = config
+        self.console = console
+        self.workspace = Path(workspace or Path.cwd()).resolve()
+        self.model = config.model
+        self.approval = config.approval_mode
+        self.messages: list[dict] = []
+        self._api_failed = False
+        self._denied = False
+        self.trust_session = False  # "don't ask again this session"
+        self.awaiting_continue = False
+        self.busy = False  # a task is executing (written from the worker thread)
+        self.cancel_requested = threading.Event()
+        self._approval_pending: dict | None = None
+        self._decline_note: str | None = None
+        self._nudge_index: int | None = None
+        self._started_at: float | None = None
+        self._queue: deque[str] = deque()
+        self.client = OpenAI(base_url=config.base_url, api_key=config.api_key, timeout=600)
+
+    # -- status for the prompt toolbar -----------------------------------------
+
+    def working_label(self) -> str:
+        """Status line for prompt_toolkit's bottom toolbar."""
+        if self._approval_pending is not None:
+            return "⏸ awaiting approval — reply 1 / 2 / 3 (or an instruction) and press Enter"
+        if self.busy and self._started_at is not None:
+            return f"working… {_fmt_elapsed(time.monotonic() - self._started_at)}"
+        return ""
+
+    # -- public entry ---------------------------------------------------------
+
+    def run(self, user_input: str) -> None:
+        """Run one user request to completion (multi-turn tool loop)."""
+        self._denied = False
+        self.busy = True
+        self._started_at = time.monotonic()
+        self.cancel_requested.clear()
+        self.messages.append({"role": "user", "content": user_input})
+        self._trim()
+        max_turns = self.config.max_turns
+        cancelled = False
+        try:
+            for _turn in range(1, max_turns + 1):
+                if self.cancel_requested.is_set():
+                    cancelled = True
+                    break
+                self._maybe_compact()
+                text, tool_calls = self._chat_stream()
+                if not tool_calls:
+                    if not text:
+                        # empty response could be a transient server hiccup;
+                        # drop the user message so /continue can retry cleanly
+                        self.messages.pop()
+                        return
+                    self.messages.append({"role": "assistant", "content": text})
+                    return
+                self.messages.append({
+                    "role": "assistant",
+                    "content": text or None,
+                    "tool_calls": tool_calls,
+                })
+                for call in tool_calls:
+                    self.messages.append({
+                        "role": "tool",
+                        "tool_call_id": call["id"],
+                        "content": self._execute_tool_call(call),
+                    })
+                if self._denied:
+                    self.awaiting_continue = True
+                    self.console.print(
+                        "[yellow]Paused — action declined. Reply with an instruction, "
+                        "or [bold]/continue[/bold] to resume.[/yellow]"
+                    )
+                    return
+                self._trim()
+            self.console.print(
+                f"[yellow]Reached max_turns ({max_turns}); stopping. /clear to reset context.[/yellow]"
+            )
+        finally:
+            self.busy = False
+            if not cancelled and not self.cancel_requested.is_set():
+                self.console.print(f"[dim]⏱ {_fmt_elapsed(time.monotonic() - self._started_at)}[/dim]")
+
+    # -- model call -----------------------------------------------------------
+
+    def _chat_stream(
+        self, tools: list | None = OPENAI_TOOL_SPECS, quiet: bool = False
+    ) -> tuple[str, list[dict]]:
+        kwargs: dict = {"model": self.model, "messages": self.messages, "stream": True}
+        if tools:
+            kwargs["tools"] = tools
+        last_exc: Exception | None = None
+        self._api_failed = False
+        self._clear_nudge()
+        for attempt in range(1, MAX_RETRIES + 1):
+            if self.cancel_requested.is_set():
+                self._clear_nudge()
+                return "", []
+            try:
+                text, tool_calls = self._consume_stream(
+                    self.client.chat.completions.create(**kwargs), quiet=quiet
+                )
+            except RETRYABLE as exc:
+                last_exc = exc
+                self.console.print(
+                    f"[dim]API error ({type(exc).__name__}); retrying (attempt {attempt}/{MAX_RETRIES})...[/dim]"
+                )
+                time.sleep(min(2 * attempt, 6))
+                continue
+            except APIStatusError as exc:
+                self._clear_nudge()
+                self.console.print(f"[red]API error {exc.status_code}: {truncate(str(exc), 500)}[/red]")
+                self._api_failed = True
+                return "", []
+            except Exception as exc:  # mid-stream failure (connection reset, parser, ...)
+                last_exc = exc
+                lowered = str(exc).lower()
+                if "function_calls" in lowered or "wrapper" in lowered:
+                    # Backend rejected the model's tool-call encoding; retrying
+                    # the identical request is useless, so change the context.
+                    self._tool_parse_nudge()
+                    continue
+                self.console.print(
+                    f"[dim]Stream interrupted ({type(exc).__name__}); retrying (attempt {attempt}/{MAX_RETRIES})...[/dim]"
+                )
+                time.sleep(min(2 * attempt, 6))
+                continue
+            if self.cancel_requested.is_set():
+                self._clear_nudge()
+                return "", []
+            # Some backends deliver parse failures as plain assistant text:
+            # empty turns and unparseable tool-call wrappers are worth one retry.
+            if not tool_calls and (not text or _looks_like_server_error(text)):
+                reason = "empty response" if not text else "server tool-call parse error"
+                if reason != "empty response":
+                    self._tool_parse_nudge()
+                self.console.print(
+                    f"[dim]Bad turn ({reason}); retrying (attempt {attempt}/{MAX_RETRIES})...[/dim]"
+                )
+                continue
+            self._clear_nudge()
+            return text, tool_calls
+        self._clear_nudge()
+        self.console.print(f"[red]Giving up after {MAX_RETRIES} attempts: {last_exc or 'bad turns'}[/red]")
+        self._api_failed = True
+        return "", []
+
+    def _tool_parse_nudge(self) -> None:
+        """Tell the model to re-emit its tool call; makes the retry non-identical."""
+        if self._nudge_index is not None:
+            return
+        self.messages.append({
+            "role": "user",
+            "content": (
+                "Your previous tool call was rejected by the server (missing/malformed "
+                "call wrapper). Emit the SAME tool call again, carefully in the proper "
+                "function-call format."
+            ),
+        })
+        self._nudge_index = len(self.messages) - 1
+
+    def _clear_nudge(self) -> None:
+        if self._nudge_index is not None and self._nudge_index < len(self.messages):
+            del self.messages[self._nudge_index]
+        self._nudge_index = None
+
+    def _consume_stream(self, stream, quiet: bool = False) -> tuple[str, list[dict]]:
+        parts: list[str] = []
+        fragments: dict[int, dict] = {}
+        for event in stream:
+            if self.cancel_requested.is_set():
+                break
+            if not event.choices:
+                continue
+            delta = event.choices[0].delta
+            if delta is None:
+                continue
+            content = getattr(delta, "content", None)
+            if content:
+                parts.append(content)
+                if not quiet:
+                    self.console.print(content, highlight=False, end="", soft_wrap=True)
+            for tc in getattr(delta, "tool_calls", None) or []:
+                index = tc.index if tc.index is not None else 0
+                slot = fragments.setdefault(index, {"id": "", "name": "", "arguments": ""})
+                if getattr(tc, "id", None):
+                    slot["id"] = tc.id
+                if getattr(tc.function, "name", None):
+                    slot["name"] += tc.function.name
+                if getattr(tc.function, "arguments", None):
+                    slot["arguments"] += tc.function.arguments
+        text = "".join(parts)
+        if text and not quiet:
+            self.console.print()
+        tool_calls = [
+            {
+                "id": spec["id"] or f"call_{i}",
+                "type": "function",
+                "function": {"name": spec["name"], "arguments": spec["arguments"] or "{}"},
+            }
+            for i, (_, spec) in enumerate(sorted(fragments.items(), key=lambda kv: kv[0]))
+        ]
+        return text, tool_calls
+
+    # -- tools ----------------------------------------------------------------
+
+    def _execute_tool_call(self, call: dict) -> str:
+        fn = call["function"]
+        name, raw_args = fn["name"], fn["arguments"]
+        spec = TOOLS_BY_NAME.get(name)
+        self.console.print(f"[bold cyan]⏺[/bold cyan] [cyan]{name}[/cyan]({self._short_args(raw_args)})")
+        if spec is None:
+            return json.dumps({"error": f"Unknown tool: {name}. Available: {', '.join(TOOLS_BY_NAME)}"})
+        try:
+            args = json.loads(raw_args) if raw_args else {}
+            if not isinstance(args, dict):
+                raise ValueError("arguments must be a JSON object")
+        except ValueError as exc:
+            return json.dumps({"error": f"Malformed tool arguments: {exc}; resend valid JSON arguments."})
+
+        if spec.destructive and self.approval == "ask" and not self.trust_session:
+            decision = self._request_approval(spec, args)
+            if decision == "always":
+                self.trust_session = True
+                self.console.print(
+                    "[yellow]Won't ask again this session — [bold]/ask[/bold] resets it.[/yellow]"
+                )
+                result = self._call_handler(spec, args)
+            elif decision == "yes":
+                result = self._call_handler(spec, args)
+            else:
+                self.console.print("  [yellow]declined — task paused[/yellow]")
+                result = {
+                    "status": "denied",
+                    "summary": "The user declined this action." + (
+                        f' User instruction instead: "{self._decline_note}"'
+                        if self._decline_note else ""
+                    ),
+                }
+                self._denied = True
+        else:
+            result = self._call_handler(spec, args)
+
+        rendered = json.dumps(result, indent=2, default=str)
+        self._print_tool_output(rendered)
+        return truncate(rendered, MAX_TOOL_RESULT_CHARS)
+
+    def _request_approval(self, spec, args: dict) -> str:
+        """Ask at the prompt; the main thread resolves it from user input."""
+        preview = None
+        if spec.name in ("edit_file", "write_file"):
+            try:
+                preview = spec.handler(self.workspace, **{**args, "apply": False}).get("diff")
+            except ToolError:
+                preview = None
+        if preview:
+            self.console.print(
+                Panel(preview or "(no changes)", title=f"preview: {spec.name}", border_style="yellow")
+            )
+        else:
+            shown = spec.preview_arg(args) if spec.preview_arg else json.dumps(args, default=str)
+            self.console.print(f"  [yellow]{shown[:400]}[/yellow]")
+
+        self._decline_note = None
+        pending = {"answer": None, "instruction": None}
+        self._approval_pending = pending
+        pending["event"] = threading.Event()
+        self.console.print(
+            "[magenta]?[/magenta] "
+            f"{spec.name} — allow this action?  "
+            "[dim](↑/↓ switch in the input field, Enter = Yes, or type an instruction and press Enter)[/dim]"
+        )
+        pending["event"].wait()
+        self._approval_pending = None
+        self._decline_note = pending["instruction"]
+        return pending["answer"] or "no"
+
+    def resolve_approval(self, line: str) -> bool:
+        """Main thread: answer a pending approval prompt. True if resolved."""
+        pending = self._approval_pending
+        if pending is None:
+            return False
+        answer = (line or "").strip().lower()
+        if answer == "" or answer.startswith("1") or answer in ("y", "yes"):
+            pending["answer"] = "yes"          # Enter commits the default: Yes
+        elif answer.startswith("2") or answer in ("a", "always"):
+            pending["answer"] = "always"
+        elif answer.startswith("3") or answer in ("n", "no"):
+            pending["answer"] = "no"
+        else:
+            pending["answer"] = "no"
+            pending["instruction"] = line
+        self._approval_pending = None
+        pending["event"].set()
+        return True
+
+    def deny_pending(self) -> None:
+        pending = self._approval_pending
+        if pending is not None:
+            pending["answer"] = "no"
+            pending["event"].set()
+
+    def _call_handler(self, spec, args: dict) -> dict:
+        try:
+            return spec.handler(self.workspace, **args)
+        except ToolError as exc:
+            return {"error": str(exc)}
+        except (FileNotFoundError, NotADirectoryError) as exc:
+            return {"error": str(exc)}
+        except TypeError as exc:
+            return {"error": f"Bad arguments for {spec.name}: {exc}"}
+        except Exception as exc:  # unexpected; keep the loop alive
+            return {"error": f"{type(exc).__name__}: {exc}"}
+
+    # -- context management ---------------------------------------------------
+
+    def _trim(self) -> None:
+        budget = self.config.max_context_chars
+        while self._size() > budget and len(self.messages) > 3:
+            self.messages.pop(1)  # keep system prompt at index 0
+        self._repair_tool_pairs()
+
+    def _repair_tool_pairs(self) -> None:
+        """Drop tool results whose assistant tool_calls message was trimmed."""
+        tool_call_ids = {
+            tc["id"]
+            for m in self.messages
+            if m.get("role") == "assistant"
+            for tc in (m.get("tool_calls") or [])
+        }
+        self.messages = [
+            m
+            for m in self.messages
+            if m.get("role") != "tool"
+            or "tool_call_id" not in m
+            or m["tool_call_id"] in tool_call_ids
+        ]
+
+    def _size(self) -> int:
+        return sum(
+            len(str(m.get("content") or "")) + len(json.dumps(m.get("tool_calls") or "", default=str))
+            for m in self.messages
+        )
+
+    def _maybe_compact(self) -> None:
+        """Auto-compaction: summarize history when it nears the context budget."""
+        if not self.config.auto_compact:
+            return
+        budget = self.config.max_context_chars
+        if self._size() > int(budget * 0.75):
+            self.compact()
+
+    def compact(self, label: str = "Compacting conversation") -> None:
+        """Summarize the conversation into a compact handoff."""
+        if len(self.messages) < 2:
+            self.console.print("[dim]Nothing to compact.[/dim]")
+            return
+        self.ensure_system()
+        before = self._size()
+        transcript = "\n".join(
+            f"[{m['role']}]: {truncate(str(m.get('content') or self._call_summary(m)), 800)}"
+            for m in self.messages
+        )
+        self.messages.append({
+            "role": "user",
+            "content": "Summarize the conversation above into a concise handoff: goals, "
+                       "files touched, changes made, remaining work. No commentary.",
+        })
+        with Progress(
+            TextColumn(f"[magenta]{label}[/magenta]"),
+            SpinnerColumn(),
+            BarColumn(bar_width=28),
+            console=self.console,
+            transient=True,
+        ) as progress:
+            progress.add_task(label, total=None)
+            summary, _ = self._chat_stream(tools=None, quiet=True)
+        handoff = summary.strip() or truncate(transcript, 8000)
+        self.messages = [
+            {"role": "system", "content": self.system_prompt()},
+            {"role": "user", "content": f"Earlier work summary:\n{handoff}\n\nContinue from here."},
+        ]
+        self.console.print(f"[dim]compacted {before:,} → {len(handoff):,} chars[/dim]")
+
+    @staticmethod
+    def _call_summary(message: dict) -> str:
+        calls = message.get("tool_calls") or []
+        return (
+            f"tool_use({', '.join(c.get('function', {}).get('name', '?') for c in calls)})"
+            if calls
+            else ""
+        )
+
+    # -- queued input ---------------------------------------------------------
+
+    def queue_input(self, text: str) -> None:
+        self._queue.append(text)
+
+    def pop_queued(self) -> str | None:
+        return self._queue.popleft() if self._queue else None
+
+    # -- model / session management -------------------------------------------
+
+    def system_prompt(self) -> str:
+        prompt = SYSTEM_PROMPT_TEMPLATE.format(workspace=self.workspace)
+        if self.config.system_prompt:
+            prompt += "\n- " + self.config.system_prompt
+        return prompt
+
+    def ensure_system(self) -> None:
+        if not any(m.get("role") == "system" for m in self.messages):
+            self.messages.insert(0, {"role": "system", "content": self.system_prompt()})
+
+    def clear(self) -> None:
+        self.messages.clear()
+        self.ensure_system()
+        self.awaiting_continue = False
+        self._denied = False
+        self.console.print("[green]Conversation cleared.[/green]")
+
+    def resume(self) -> None:
+        """Re-run the paused task after a declined action (/continue)."""
+        if not self.awaiting_continue:
+            self.console.print("[dim]Nothing to continue — no paused task.[/dim]")
+            return
+        self.awaiting_continue = False
+        self.run("Continue the paused task from where it stopped.")
+
+    def unload_model(self) -> None:
+        """Ask an Ollama server to release the model from RAM right away.
+
+        Sends the documented unload call (keep_alive: 0) against the native API.
+        Non-Ollama servers (LM Studio, vLLM) 404 this path and are ignored.
+        """
+        base = self.config.base_url.rstrip("/")
+        if base.endswith("/v1"):
+            base = base[: -len("/v1")]
+        try:
+            req = urllib.request.Request(
+                base + "/api/generate",
+                data=json.dumps({"model": self.model, "keep_alive": 0}).encode(),
+                headers={"Content-Type": "application/json"},
+            )
+            urllib.request.urlopen(req, timeout=10).read()
+        except Exception:
+            pass  # unload is best-effort; never disturb the session
+
+    def list_models(self) -> list[str]:
+        """Query /v1/models on the configured base_url."""
+        try:
+            return [m.id for m in self.client.models.list().data]
+        except (APIConnectionError, APIStatusError, APITimeoutError) as exc:
+            self.console.print(f"[red]Cannot list models: {truncate(str(exc), 300)}[/red]")
+            return []
+
+    def set_model(self, model: str | None) -> None:
+        if not model:
+            models = self.list_models()
+            self.console.print(f"Current model: [cyan]{self.model}[/cyan]. Available: {models or '(server unreachable)'}")
+            return
+        models = self.list_models()
+        if models and not any(m == model for m in models):
+            partial = ", ".join(m for m in models if model.lower() in m.lower()) or "(no similar)"
+            self.console.print(
+                f"[yellow]{model!r} not listed by the server; closest: {partial}. Using it anyway.[/yellow]"
+            )
+        self.model = model
+        self.console.print(f"[green]Model set to {self.model}[/green]")
+
+    def _print_tool_output(self, rendered: str) -> None:
+        lines = rendered.splitlines()
+        if len(rendered) > 600:
+            last = lines[-1][:180] if lines else ""
+            self.console.print(f"  [dim]⏺ {len(lines)} lines; {last}[/dim]")
+        else:
+            for line in lines:
+                self.console.print(f"  [dim]{line[:240]}[/dim]")
+
+    @staticmethod
+    def _short_args(raw_args: str) -> str:
+        try:
+            args = json.loads(raw_args or "{}")
+            if isinstance(args, dict):
+                return ", ".join(
+                    f"{k}={truncate(str(v).replace(chr(10), ' '), 60)!r}"
+                    for k, v in list(args.items())[:3]
+                )
+        except ValueError:
+            pass
+        return truncate(raw_args or "", 80)

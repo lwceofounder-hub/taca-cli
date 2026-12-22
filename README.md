@@ -1,0 +1,127 @@
+# taca-cli
+
+`taca` is a Claude-Code-style agentic coding CLI that runs a local model through any OpenAI-compatible API server — Ollama (default), LM Studio, vLLM — and lets it explore and edit your project with a small, jailed tool set.
+
+## Install
+
+One-liner (downloads `install.sh` from GitHub and runs it — installs to `~/.local/share/taca-cli`, symlinks the `taca` command into `~/.local/bin`):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/lwceofounder-hub/taca-cli/main/install.sh | bash
+```
+
+Or with wget, or `bash install.sh` after cloning:
+
+```bash
+wget -qO- https://raw.githubusercontent.com/lwceofounder-hub/taca-cli/main/install.sh | bash
+```
+
+The script handles everything: fetches the latest source from GitHub, creates an isolated `.venv`, installs the package, and puts `taca` on your `PATH`. Requirements: Python **3.11+** and either `git` or `curl`/`wget`.
+
+```bash
+bash install.sh            # first install / reinstall
+bash install.sh update     # re-fetch the latest code from GitHub
+bash install.sh uninstall  # remove everything it installed
+```
+
+Then follow the **Setup** section below to pull the model.
+
+## Tools
+
+| Tool | What it does |
+| --- | --- |
+| `read_file` | read a file (optionally a line range) |
+| `grep_search` | regex search across files, optional glob filter |
+| `list_dir` | list a directory |
+| `write_file` | create/overwrite a file (shows a unified diff first) |
+| `edit_file` | exact-string replacement (shows a unified diff first) |
+| `create_project` | scaffold `python-cli`, `fastapi`, `node-ts`, `rust`, or `java` (+ `git init`) |
+| `scan_errors` | run available toolchains (`ruff`/`mypy`, `tsc --noEmit`, `cargo check`, `go vet`, Python compile) and normalize diagnostics to `file:line:col: message` |
+| `run_shell` | run a shell command with its cwd jailed to the workspace |
+| `web_search` / `fetch_url` | search (`ddgs`; or Tavily/Brave via `TAVILY_API_KEY` / `BRAVE_API_KEY`) and read a URL |
+
+All paths are jailed to the current workspace — traversal (`../`) and symlink escapes are rejected.
+
+## Setup
+
+Requires Python **3.11+** and [Ollama](https://ollama.com) (or another OpenAI-compatible server):
+
+```bash
+ollama pull muse-glimmer-1.5:30b-q4_K
+pip install -e '.[dev]'      # or: pipx install -e .
+```
+
+## Usage
+
+Interactive REPL:
+
+```bash
+cd my-project && taca
+```
+
+One-shot mode:
+
+```bash
+taca "fix the failing build in tests/"
+cat error.log | taca "diagnose this"
+```
+
+Example session:
+
+```
+› list the tests and run them, then fix whatever fails
+⏺ list_dir()
+⏺ run_shell(command='python -m pytest -q')
+⏺ read_file(path='tests/test_util.py')
+⏺ edit_file(path='src/util.py')            ← shows the diff, asks for approval
+⏺ run_shell(command='python -m pytest -q')  ← green
+```
+
+Configuration lives in `~/.taca/config.json`:
+
+```json
+{
+  "model": "muse-glimmer-1.5:30b-q4_K",
+  "base_url": "http://localhost:11434/v1",
+  "approval_mode": "ask",
+  "max_turns": 20,
+  "max_context_chars": 60000,
+  "auto_compact": true,
+  "unload_on_exit": true
+}
+```
+
+CLI flags: `--model/-m`, `--base-url`, `--yes` (auto-approve everything), `--max-turns`, `--workspace/-C`.
+
+REPL commands:
+
+- `/model [name]` · `/models` — switch model, list what the server offers
+- `/auto` · `/ask` — toggle confirmation for destructive actions
+- `/continue` — resume a paused task (after you declined an action with `3. No`)
+- `/unload` — ask Ollama to free the model's RAM right now
+- `/compact` — summarize history to reclaim context · `/clear` — wipe it
+- `/tools` — list tools · `/exit` — quit
+
+Approval model: in the default `ask` mode, every write, edit, scaffold, and shell command shows a preview (diff, or the command) and opens an arrow-key menu:
+
+```
+? write_file — allow this action? (1-3/arrows, Enter confirms)
+» 1) Yes
+  2) Yes, don't ask again this session   ← /ask clears it again
+  3) No                                  ← pauses the task
+```
+
+```
+⣾ working… 00:00:12                    ← status line above the field while working
+? write_file — allow this action?      ← destructive tools ask at the prompt
+❯ 1. Yes                               ← ↑/↓ switch, Enter commits (default: Yes)
+  2. Yes, don't ask again this session
+  3. No                                ← or just type an instruction instead
+› (input field, always at the bottom — editable, wrapping, /-autocomplete)
+```
+
+Typing while a task works queues the message (`✓ queued: …`) and runs it right after; `/exit` (or Ctrl+D) always quits instantly, whatever is running. `--yes` or `/auto` skips confirmations entirely.
+
+While a task runs, a `⣽ working… 00:01:23` footer counts elapsed time live, and each finished task prints its total as `⏱ 00:01:23`.
+
+**Context management (30B on 24 GB VRAM):** taca sizes the working context at ~16k tokens (`max_context_chars: 60000`; a 30B q4 model plus a 16k GQA KV cache fits in 24 GB with headroom — 32k would not). When history reaches 75% of that, compaction runs automatically during a task with a `Compacting conversation` progress bar, replacing history with a summarized handoff (`/compact` does the same on demand; `auto_compact: false` turns it off, hard trimming still applies). Note this only works if your server actually serves a ≥16k-token window: Ollama honors `OLLAMA_CONTEXT_LENGTH=16384` (or `OLLAMA_CONTEXT_LENGTH=16384 ollama serve`), llama.cpp-based servers take `-c 16384`.

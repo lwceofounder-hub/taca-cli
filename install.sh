@@ -1,0 +1,141 @@
+#!/usr/bin/env bash
+#
+# taca-cli installer: fetches the latest source from GitHub, installs it in an
+# isolated venv and puts the `taca` command on your PATH.
+#
+#   bash install.sh              install (or reinstall over an existing one)
+#   bash install.sh update       re-fetch the latest code from GitHub
+#   bash install.sh uninstall    remove everything this script installed
+#
+# Custom locations (optional):
+#   TACA_INSTALL_DIR=...  app directory     (default ~/.local/share/taca-cli)
+#   TACA_BIN_DIR=...      symlink location  (default ~/.local/bin)
+#   TACA_REF=...          branch or tag     (default main)
+
+set -euo pipefail
+
+REPO="lwceofounder-hub/taca-cli"
+REF="${TACA_REF:-main}"
+INSTALL_DIR="${TACA_INSTALL_DIR:-$HOME/.local/share/taca-cli}"
+BIN_DIR="${TACA_BIN_DIR:-$HOME/.local/bin}"
+RAW_URL="https://raw.githubusercontent.com/$REPO/$REF"
+
+msg()  { printf '\033[1;36m==>\033[0m \033[1m%s\033[0m\n' "$*"; }
+ok()   { printf '\033[1;32m ✔ \033[0m%s\n' "$*"; }
+warn() { printf '\033[1;33m ! \033[0m%s\n' "$*" >&2; }
+die()  { printf '\033[1;31m✘ %s\033[0m\n' "$*" >&2; exit 1; }
+
+command_exists() { command -v "$1" >/dev/null 2>&1; }
+
+# ---------- pick a Python >= 3.11 ----------
+pick_python() {
+  local candidate
+  for candidate in python3.13 python3.12 python3.11 python3; do
+    if command_exists "$candidate" && "$candidate" -c 'import sys; exit(0 if sys.version_info >= (3, 11) else 1)' 2>/dev/null; then
+      echo "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# ---------- fetch latest source ----------
+fetch_source() {
+  local dest="$1"
+  msg "Downloading taca-cli ($REF) from github.com/$REPO"
+  if command_exists git; then
+    git clone --depth 1 --branch "$REF" "https://github.com/$REPO.git" "$dest" 2>/dev/null \
+      || die "git clone failed — check your internet connection and that '$REF' exists on github.com/$REPO"
+  else
+    command_exists curl || command_exists wget || die "Need git, curl or wget to download taca-cli"
+    local tarball="https://github.com/$REPO/archive/refs/heads/$REF.tar.gz"
+    if command_exists curl; then
+      curl -fsSL "$tarball" -o "$dest.tar.gz" || die "Download failed (curl)"
+    else
+      wget -qO "$dest.tar.gz" "$tarball" || die "Download failed (wget)"
+    fi
+    mkdir -p "$dest"
+    tar -xzf "$dest.tar.gz" -C "$dest" --strip-components 1
+    rm -f "$dest.tar.gz"
+  fi
+  ok "Source ready"
+}
+
+install_taca() {
+  msg "Installing taca-cli"
+  local tmp
+  tmp="$(mktemp -d)"
+  trap 'rm -rf "$tmp"' EXIT
+
+  fetch_source "$tmp/taca-cli"
+
+  local py
+  py="$(pick_python)" || die "Python 3.11+ not found. Install it first (https://www.python.org/downloads/) and re-run."
+
+  msg "Building virtualenv with $py"
+  rm -rf "$INSTALL_DIR"
+  mkdir -p "$(dirname "$INSTALL_DIR")"
+  mv "$tmp/taca-cli" "$INSTALL_DIR"
+  "$py" -m venv "$INSTALL_DIR/.venv"
+
+  msg "Installing package into the venv (a minute or two)"
+  "$INSTALL_DIR/.venv/bin/pip" install --quiet --upgrade pip
+  "$INSTALL_DIR/.venv/bin/pip" install --quiet "$INSTALL_DIR"
+  ok "Package installed"
+
+  mkdir -p "$BIN_DIR"
+  ln -sf "$INSTALL_DIR/.venv/bin/taca" "$BIN_DIR/taca"
+  ok "Symlinked $BIN_DIR/taca"
+
+  if ! command_exists taca && ! echo "$PATH" | tr ':' '\n' | grep -qx "$BIN_DIR"; then
+    warn "$BIN_DIR is not on your PATH — add this to your shell profile:"
+    warn "    export PATH=\"$BIN_DIR:\$PATH\""
+  fi
+
+  if ! command_exists ollama; then
+    warn "Ollama not found. taca needs an OpenAI-compatible server:"
+    warn "    https://ollama.com  →  ollama pull muse-glimmer-1.5:30b-q4_K"
+  else
+    ok "Ollama detected — pull a model if you haven't: ollama pull muse-glimmer-1.5:30b-q4_K"
+  fi
+
+  # shellcheck disable=SC2318
+  VERSION="$("$BIN_DIR/taca" --version 2>/dev/null || echo "unknown")"
+  echo
+  msg "Installed $VERSION"
+  echo "    command:   $BIN_DIR/taca"
+  echo "    directory: $INSTALL_DIR"
+  echo
+  echo "  Start:   cd your-project && taca"
+  echo "  Try:     taca \"fix the failing build in tests/\""
+  echo
+}
+
+uninstall_taca() {
+  msg "Uninstalling taca-cli"
+  [ -e "$INSTALL_DIR" ] && rm -rf "$INSTALL_DIR" && ok "Removed $INSTALL_DIR"
+  [ -L "$BIN_DIR/taca" ] && rm -f "$BIN_DIR/taca" && ok "Removed $BIN_DIR/taca"
+  [ -e "$HOME/.taca" ] && warn "Left your config & saved sessions in ~/.taca (delete manually if you want)"
+  ok "Done"
+}
+
+case "${1:-install}" in
+  install)   install_taca ;;
+  update)    install_taca ;;
+  uninstall) uninstall_taca ;;
+  -h|--help)
+    cat <<USAGE
+taca-cli installer
+
+  bash install.sh              install (skips re-download conflicts by replacing)
+  bash install.sh update       same as install — re-fetches the latest code
+  bash install.sh uninstall    remove the app directory and the taca symlink
+
+Environment:
+  TACA_INSTALL_DIR   app directory     (default ~/.local/share/taca-cli)
+  TACA_BIN_DIR       symlink location  (default ~/.local/bin)
+  TACA_REF           branch or tag     (default main)
+USAGE
+    ;;
+  *) die "Unknown option: $1 (try --help)" ;;
+esac
