@@ -592,13 +592,20 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
         text=_log_formatted, show_cursor=False, get_cursor_position=_log_cursor
     )
 
-    sel_state = {"start": None, "hi": None}  # drag start + active highlight span
+    sel_state = {"start": None, "hi": None, "anchor": None, "last_full": (0, 0)}
 
     def _strip_ansi(text: str) -> str:
         import re as _re
         return _re.sub(
             r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07|\x1b[()][0-9A-B]?", "", text
         )
+
+    def _selection_lines() -> list:
+        """Log text the way it is rendered: speaker marker swapped, no ANSI."""
+        t = log["text"]
+        if SPKR_MARKER in t:
+            t = t.replace(SPKR_MARKER, "◉")  # stand-in for the rendered frame
+        return _strip_ansi(t).split("\n")
 
     def _apply_selection(frags, span):
         """Re-render formatted-text fragments with the selected span inverted.
@@ -667,10 +674,7 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
         speaker marker), so slicing must happen on that same plain text —
         otherwise styled lines get truncated."""
         (y1, x1), (y2, x2) = sorted([a, b])
-        t = log["text"]
-        if SPKR_MARKER in t:
-            t = t.replace(SPKR_MARKER, "◉")  # stand-in for the rendered frame
-        lines = _strip_ansi(t).split("\n")
+        lines = _selection_lines()
         if y1 >= len(lines):
             return ""
         y2 = min(y2, len(lines) - 1)
@@ -694,18 +698,30 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
         elif et == MouseEventType.SCROLL_DOWN:
             log["bias"] = max(0, log["bias"] - 5)
         elif et == MouseEventType.MOUSE_DOWN and mouse_event.button == MouseButton.LEFT:
-            sel_state["hi"] = None  # click re-arms and clears any highlight
+            sel_state["hi"] = None   # click re-arms and clears any highlight
+            sel_state["anchor"] = None
             sel_state["start"] = (mouse_event.position.y, mouse_event.position.x)
         elif et == MouseEventType.MOUSE_MOVE and sel_state["start"] is not None:
             # live highlight while the drag is in progress (1003h any-motion
             # tracking is enabled by prompt_toolkit)
-            sel_state["hi"] = tuple(sorted([
-                sel_state["start"],
-                (mouse_event.position.y, mouse_event.position.x),
-            ]))
+            if sel_state.get("anchor") == "bottom":
+                sel_state["hi"] = tuple(sorted([
+                    (mouse_event.position.y, mouse_event.position.x),
+                    sel_state["last_full"]]))
+            else:
+                sel_state["hi"] = tuple(sorted([
+                    sel_state["start"],
+                    (mouse_event.position.y, mouse_event.position.x)]))
             app.invalidate()
             return None
         elif et == MouseEventType.MOUSE_UP and sel_state["start"] is not None:
+            pos = (mouse_event.position.y, mouse_event.position.x)
+            if sel_state.get("anchor") == "bottom":
+                sel_state["hi"] = tuple(sorted([pos, sel_state["last_full"]]))
+            elif sel_state.get("anchor") == "top":
+                sel_state["hi"] = tuple(sorted([(0, 0), pos]))
+            else:
+                sel_state["hi"] = tuple(sorted([sel_state["start"], pos])) if pos != sel_state["start"] else None
             _finish_selection()
             return None
         else:
@@ -713,32 +729,57 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
         app.invalidate()
         return None
 
-    def _finish_selection():
-        """Complete a drag: use the last motion position as the end, copy
-        silently, keep the region highlighted. Used for releases inside the
-        log and for releases that land in a neighbouring window."""
+    def _finish_selection(_span=None):
+        """Complete a drag: copy silently, keep the region highlighted.
+        `_span` given by an in-log release; otherwise use the last motion
+        position (releases that land in a neighbouring window)."""
+        if _span is None:
+            _span = sel_state.get("hi")
+        elif _span == sel_state.get("hi"):
+            pass
         start = sel_state["start"]
         sel_state["start"] = None
-        if start is None:
-            return
-        hi = sel_state.get("hi")
-        if not hi:
+        if start is None or not _span or _span[0] == _span[1]:
             sel_state["hi"] = None
             return
-        data = _strip_ansi(_selection_text(hi[0], hi[1]))
+        data = _selection_text(_span[0], _span[1])
         if data.strip():
             # copy silently — nothing goes into the log; the highlight is
             # the feedback (⌘C/Ctrl+C from a native selection also works
             # via Alt+M mode).
             _copy_to_clipboard(data)
-            sel_state["hi"] = hi
+            sel_state["hi"] = _span
             app.invalidate()
+        else:
+            sel_state["hi"] = None
 
-    def _outside_mouse(mouse_event):
-        """A drag release that lands outside the log (banner, status line,
-        input box) still ends the selection here instead of dying."""
-        from prompt_toolkit.mouse_events import MouseEventType
-        if mouse_event.event_type == MouseEventType.MOUSE_UP and sel_state["start"] is not None:
+    def _banner_mouse(mouse_event):
+        """Banner anchors a selection at the very top of the log: a drag that
+        *starts* on the banner (its edge is right above the first log line)
+        still selects from the first character down into the log."""
+        from prompt_toolkit.mouse_events import MouseEventType, MouseButton
+        et = mouse_event.event_type
+        if et == MouseEventType.MOUSE_DOWN and mouse_event.button == MouseButton.LEFT:
+            sel_state["hi"] = None
+            sel_state["anchor"] = "top"
+            sel_state["start"] = (0, 0)
+        elif et == MouseEventType.MOUSE_UP:
+            _finish_selection()
+        return None
+
+    def _status_mouse(mouse_event):
+        """Status line anchors a selection at the very end of the log, so a
+        drag that *starts* below the last line reaches the full stop."""
+        from prompt_toolkit.mouse_events import MouseEventType, MouseButton
+        et = mouse_event.event_type
+        if et == MouseEventType.MOUSE_DOWN and mouse_event.button == MouseButton.LEFT:
+            sel_state["hi"] = None
+            sel_state["anchor"] = "bottom"
+            sel_state["start"] = (0, 0)  # placeholder; span driven by last_full
+            lines = _selection_lines()
+            last = max(0, len(lines) - 2)  # ignore the trailing empty line
+            sel_state["last_full"] = (last, len(lines[last]))
+        elif et == MouseEventType.MOUSE_UP:
             _finish_selection()
         return None
 
@@ -750,7 +791,7 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
         right_margins=[_AutoHideScrollbar(display_arrows=True)],
     )
     _status_control = FormattedTextControl(text=status_control_text, show_cursor=False)
-    _status_control.mouse_handler = _outside_mouse
+    _status_control.mouse_handler = _status_mouse
     status_window = Window(
         content=_status_control,
         dont_extend_height=True,  # pinned: never grows, so no drift with log size
@@ -822,7 +863,7 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
         return ANSI(buf.getvalue() + "\n")  # one blank spacer line under the banner
 
     _banner_control = FormattedTextControl(text=_banner_text, show_cursor=False)
-    _banner_control.mouse_handler = _outside_mouse
+    _banner_control.mouse_handler = _banner_mouse
     top_window = Window(
         content=_banner_control,
         dont_extend_height=True,
