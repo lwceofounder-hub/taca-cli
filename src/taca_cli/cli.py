@@ -294,8 +294,10 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False) -> None:
     from prompt_toolkit.application import Application
     from prompt_toolkit.buffer import Buffer
     from prompt_toolkit.formatted_text import ANSI
+    from prompt_toolkit.filters import has_completions
     from prompt_toolkit.layout import HSplit, VSplit, Window, FormattedTextControl, Layout
     from prompt_toolkit.layout.controls import BufferControl
+    from prompt_toolkit.layout.menus import CompletionsMenu
     from prompt_toolkit.layout.dimension import Dimension as D
     from prompt_toolkit.filters import Condition
 
@@ -580,6 +582,8 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False) -> None:
     layout = HSplit([
         log_window,
         status_window,  # working/approval/queued hints sit right above the box
+        # Claude-style: typing '/' pops the command list right above the box
+        CompletionsMenu(max_height=6, scroll_offset=1, extra_filter=has_completions),
         _box_row("╭", "╮"),
         input_row,
         _box_row("╰", "╯"),
