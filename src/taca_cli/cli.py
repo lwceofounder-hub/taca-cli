@@ -409,13 +409,18 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False) -> None:
                     app.exit()
                 return
             agent.queue_input(user_input)
-            sink_console.print(f"[dim]✓ queued: {user_input}[/dim]")
+            sink_console.print(
+                "[bold cyan]Your Prompt:[/bold cyan] "
+                f"{user_input} [dim](queued — runs after the current task)[/dim]"
+            )
             return
         if user_input.startswith("/") and cmd not in WORKER_SLASH:
             if _handle_slash(agent, config, user_input, console=sink_console):
                 state["exit"] = True
                 app.exit()
             return
+
+        sink_console.print(f"[bold cyan]Your Prompt:[/bold cyan] {user_input}")
 
         def run():
             state["exit"] = run_task_chain(agent, config, text=user_input, console=sink_console) or state["exit"]
