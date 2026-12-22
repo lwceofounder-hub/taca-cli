@@ -718,6 +718,11 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
             sel_state["anchor"] = None
             sel_state["start"] = (mouse_event.position.y, mouse_event.position.x)
         elif et == MouseEventType.MOUSE_MOVE and sel_state["start"] is not None:
+            # Blank cells (empty lines, padding) have no position data and
+            # arrive as a fake (0,0) — ignore them so the highlight can't
+            # collapse while sweeping across empty area.
+            if mouse_event.position == Point(0, 0) and sel_state["start"] != (0, 0):
+                return None
             # live highlight while the drag is in progress (1003h any-motion
             # tracking is enabled by prompt_toolkit)
             if sel_state.get("anchor") == "bottom":
@@ -732,13 +737,18 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
             return None
         elif et == MouseEventType.MOUSE_UP and sel_state["start"] is not None:
             pos = (mouse_event.position.y, mouse_event.position.x)
-            if sel_state.get("anchor") == "bottom":
+            if pos == Point(0, 0) and sel_state["start"] != (0, 0):
+                # released over blank area — finish with the last real span
+                _finish_selection()
+            elif sel_state.get("anchor") == "bottom":
                 sel_state["hi"] = tuple(sorted([pos, sel_state["last_full"]]))
+                _finish_selection(sel_state["hi"])
             elif sel_state.get("anchor") == "top":
                 sel_state["hi"] = tuple(sorted([(0, 0), pos]))
+                _finish_selection(sel_state["hi"])
             else:
-                sel_state["hi"] = tuple(sorted([sel_state["start"], pos])) if pos != sel_state["start"] else None
-            _finish_selection()
+                span = tuple(sorted([sel_state["start"], pos])) if pos != sel_state["start"] else None
+                _finish_selection(span)
             return None
         else:
             return NotImplemented
