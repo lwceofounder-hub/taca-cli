@@ -300,7 +300,7 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
 
     log = {"text": "", "bias": 0}
     state = {"thread": None, "exit": False, "last_ctrlc": 0.0, "fresh": new_session}
-    app_state = {"mouse_on": False}  # selection/copy by default; Alt+M = wheel scroll
+    app_state = {"mouse_on": True}  # mouse captured: wheel scrolls log, drag copies
 
     class LogSink:
         """file-like sink: everything rich prints lands in the agent log."""
@@ -582,14 +582,69 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
         text=_log_formatted, show_cursor=False, get_cursor_position=_log_cursor
     )
 
+    sel_state = {"start": None}  # drag-selection: (content line, col) at press
+
+    def _strip_ansi(text: str) -> str:
+        import re as _re
+        return _re.sub(
+            r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07|\x1b[()][0-9A-B]?", "", text
+        )
+
+    def _copy_to_clipboard(text: str) -> bool:
+        """System clipboard for the drag selection (pbcopy on macOS, xclip or
+        wl-copy on Linux)."""
+        import subprocess
+        for cmd in (["pbcopy"], ["xclip", "-selection", "clipboard"], ["wl-copy"]):
+            try:
+                subprocess.run(cmd, input=text.encode("utf-8"), check=True, timeout=5)
+                return True
+            except (OSError, subprocess.SubprocessError):
+                continue
+        return False
+
+    def _selection_text(a, b) -> str:
+        """Extract the dragged region from the log (content line/col coords)."""
+        (y1, x1), (y2, x2) = sorted([a, b])
+        lines = log["text"].split("\n")
+        if y1 >= len(lines):
+            return ""
+        y2 = min(y2, len(lines) - 1)
+        if y1 == y2:
+            return lines[y1][x1:x2 if x2 > x1 else len(lines[y1])]
+        mid = lines[y1 + 1:y2]
+        tail = lines[y2][:x2] if (x2 and y2 < len(lines)) else lines[y2]
+        return "\n".join([lines[y1][x1:], *mid, tail])
+
     def _log_mouse(mouse_event):
-        """Mouse wheel scrolls the log (and stops the terminal from scrolling
-        its own scrollback above the banner). Clicks fall through."""
-        from prompt_toolkit.mouse_events import MouseEventType
-        if mouse_event.event_type == MouseEventType.SCROLL_UP:
+        """Mouse wheel scrolls the log; a left drag copies the selection to
+        the clipboard. Capturing the mouse also stops the terminal from
+        scrolling its own scrollback above the pinned banner."""
+        from prompt_toolkit.mouse_events import MouseEventType, MouseButton
+        et = mouse_event.event_type
+        if et == MouseEventType.SCROLL_UP:
             log["bias"] += 5
-        elif mouse_event.event_type == MouseEventType.SCROLL_DOWN:
+        elif et == MouseEventType.SCROLL_DOWN:
             log["bias"] = max(0, log["bias"] - 5)
+        elif et == MouseEventType.MOUSE_DOWN and mouse_event.button == MouseButton.LEFT:
+            sel_state["start"] = (mouse_event.position.y, mouse_event.position.x)
+        elif et == MouseEventType.MOUSE_UP and sel_state["start"] is not None:
+            start = sel_state["start"]
+            sel_state["start"] = None
+            pos = (mouse_event.position.y, mouse_event.position.x)
+            if pos == start:
+                return None  # a plain click, not a drag
+            data = _selection_text(start, pos)
+            data = _strip_ansi(data)
+            if data.strip():
+                if _copy_to_clipboard(data):
+                    sink_console.print(
+                        f"[green]📋 copied {len(data)} chars → clipboard[/green] "
+                        f"[dim]{truncate(data.strip().replace(chr(10), ' ⏎ '), 60)}[/dim]"
+                    )
+                else:
+                    sink_console.print("[yellow]no clipboard tool found (pbcopy/xclip/wl-copy)[/yellow]")
+                app.invalidate()
+            return None
         else:
             return NotImplemented
         app.invalidate()
@@ -664,8 +719,8 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
                 "[bold magenta]Taca CLI[/bold magenta] [dim]" + __version__ + "[/dim]\n"
                 f"model [cyan]{agent.model}[/cyan] · approval [magenta]{agent.approval}[/magenta] · "
                 f"workspace [cyan]{agent.workspace}[/cyan]\n"
-                "[dim]/help for commands · type freely while working (it queues) · PgUp/PgDn scroll · "
-            "drag to select/copy · Alt+M = wheel scroll[/dim]",
+                "[dim]/help for commands · type freely while working (it queues) · "
+            "wheel/PgUp/PgDn scroll · drag = copy · Alt+M = native select[/dim]",
                 border_style="magenta",
                 title="taca",
             )
