@@ -274,8 +274,9 @@ class Agent:
                         self.messages.append({
                             "role": "user",
                             "content": ("Your reply stopped mid-sentence before issuing the tool "
-                                        "call. Continue exactly where it stopped and issue the "
-                                        "same tool call in the proper format."),
+                                        "call. Do NOT re-read files or repeat earlier tool calls; "
+                                        "take the very next unresolved step and issue exactly one "
+                                        "new tool call in the proper format."),
                         })
                         continue
                     return
@@ -284,7 +285,6 @@ class Agent:
                     "content": text or None,
                     "tool_calls": tool_calls,
                 })
-                self._continuations = 0
                 self._saw_tool_turn = True
                 for call in tool_calls:
                     self.messages.append({
@@ -466,6 +466,22 @@ class Agent:
                 )
                 text = ""
             return text, tool_calls
+        if (getattr(self, "_giveup_bounces", 0) < 2
+                and (_looks_like_server_error(str(last_exc or ""))
+                     or "function_calls" in str(last_exc or "")
+                     or not last_exc)):
+            # the model persisted in emitting broken wrappers; bounce the
+            # server once and give it one clean stream with the full retry
+            # budget, before surfacing the give-up to the user.
+            self._giveup_bounces = getattr(self, "_giveup_bounces", 0) + 1
+            dlog("agent", "parse give-up → bouncing model for a final clean retry")
+            self.unload_model()
+            time.sleep(1)
+            self._ensure_context_now()
+            self._clear_nudge()
+            self._empty_streak = 0
+            self._nudge_index = None
+            return self._chat_stream(tools=tools, quiet=quiet)
         self._clear_nudge()
         _error_trace("giving up after %d attempts: %s | last parse error: %s" % (
             MAX_RETRIES, last_exc or "bad turns", getattr(self, "_last_parse_error", None)))
@@ -779,15 +795,8 @@ class Agent:
             "content": "Summarize the conversation above into a concise handoff: goals, "
                        "files touched, changes made, remaining work. No commentary.",
         })
-        with Progress(
-            TextColumn(f"[magenta]{label}[/magenta]"),
-            SpinnerColumn(),
-            BarColumn(bar_width=28),
-            console=self.console,
-            transient=True,
-        ) as progress:
-            progress.add_task(label, total=None)
-            summary, _ = self._chat_stream(tools=None, quiet=True)
+        self.console.print(f"[magenta]{label}…[/magenta]")
+        summary, _ = self._chat_stream(tools=None, quiet=True)
         handoff = summary.strip() or truncate(transcript, 8000)
         self.messages = [
             {"role": "system", "content": self.system_prompt()},
