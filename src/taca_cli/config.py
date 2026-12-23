@@ -26,7 +26,7 @@ class TacaConfig:
     base_url: str = DEFAULT_BASE_URL
     api_key: str = field(default_factory=lambda: os.environ.get("TACA_API_KEY", "not-needed"))
     approval_mode: str = "ask"
-    max_turns: int = 40
+    max_turns: int = 20
     max_context_chars: int = 60_000  # ~16k tokens; fits 24GB VRAM alongside a 30B q4 model
     auto_compact: bool = True  # summarize history at 75% of the context budget
     system_prompt: str = ""

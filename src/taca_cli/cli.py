@@ -53,6 +53,7 @@ SLASH_COMMANDS = {
     "/continue": "resume a paused task after a declined action",
     "/compact": "summarize history to reclaim context",
     "/context <8k|16k|32k>": "set the model context window",
+    "/turn <n>": "set the per-task tool-turn budget (default 20)",
     "/session <name>": "save the session now (with a name → named snapshot)",
     "/resume [name|n]": "list saved sessions, or resume one into the live session",
     "/unload": "ask Ollama to free the model's RAM now",
@@ -1055,6 +1056,17 @@ def _handle_slash(agent: Agent, config: TacaConfig, line: str, console=None) -> 
     parts = line.split(maxsplit=1)
     command, argument = parts[0].lower(), (parts[1].strip() if len(parts) > 1 else "")
 
+    if command == "/turn":
+        value = argument.strip()
+        if value.isdigit():
+            n = max(1, min(500, int(value)))
+            agent.config.max_turns = n
+            config.save()
+            console.print(f"[green]Turn budget set to {n} "
+                          "(tool round-trips per task) — saved.[/green]")
+        else:
+            console.print(f"[cyan]current turns: {config.max_turns}[/cyan] — use /turn <n>")
+        return False
     if command == "/context":
         parse = (argument.strip().lower() or "")
         sizes = {"4k": 4096, "8k": 8192, "16k": 16384, "32k": 32768}
