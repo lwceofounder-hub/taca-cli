@@ -353,7 +353,12 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
                 marker = "❯ " if i == sel else "  "
                 out.append((style, f"{marker}{choice}\n"))
             return out
-        if is_busy():
+        if getattr(agent, "_compacting", False):
+            # single-line, self-updating progress bar in the status area
+            frame = SPINNER_FRAMES[int(time.monotonic() * 10) % len(SPINNER_FRAMES)]
+            elapsed = int(time.monotonic() - getattr(agent, "_compacting_started", time.monotonic()))
+            out = [("class:status-busy", f"⏳ {getattr(agent, '_compacting_label', 'Compacting conversation')}… {elapsed}s")]
+        elif is_busy():
             frame = SPINNER_FRAMES[int(time.monotonic() * 10) % len(SPINNER_FRAMES)]
             out = [("class:status-busy", f"{frame} {agent.working_label()}")]
         else:

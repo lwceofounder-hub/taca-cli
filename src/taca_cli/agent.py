@@ -213,6 +213,9 @@ class Agent:
         self._last_parse_error: str | None = None
         self._ctx_ensured = False
         self._ctx_ensuring = False
+        self._compacting = False
+        self._compacting_label = ""
+        self._compacting_started = 0.0
         self._started_at: float | None = None
         self._queue: deque[str] = deque()
         self.client = OpenAI(base_url=config.base_url, api_key=config.api_key, timeout=600)
@@ -795,8 +798,13 @@ class Agent:
             "content": "Summarize the conversation above into a concise handoff: goals, "
                        "files touched, changes made, remaining work. No commentary.",
         })
-        self.console.print(f"[magenta]{label}…[/magenta]")
-        summary, _ = self._chat_stream(tools=None, quiet=True)
+        self._compacting = True
+        self._compacting_label = label
+        self._compacting_started = time.monotonic()
+        try:
+            summary, _ = self._chat_stream(tools=None, quiet=True)
+        finally:
+            self._compacting = False
         handoff = summary.strip() or truncate(transcript, 8000)
         self.messages = [
             {"role": "system", "content": self.system_prompt()},
@@ -885,6 +893,9 @@ class Agent:
     def unload_model(self) -> None:
         self._ctx_ensured = False
         self._ctx_ensuring = False
+        self._compacting = False
+        self._compacting_label = ""
+        self._compacting_started = 0.0
         """Ask an Ollama server to release the model from RAM right away.
 
         Sends the documented unload call (keep_alive: 0) against the native API.
