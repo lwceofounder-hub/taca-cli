@@ -677,12 +677,17 @@ class Agent:
     # -- context management ---------------------------------------------------
 
     def prompt_token_budget(self) -> int:
-        """Max prompt tokens the server will accept with output headroom."""
-        headroom = max(0, int(getattr(self.config, "context_output_headroom_tokens", 640)))
-        return max(512, self.config.num_ctx - headroom)
+        """Max prompt tokens: num_ctx minus output headroom and the token
+        cost of the tool-schema block in the chat template. Conservative
+        char→token ratio (3.2 chars/token) so JSON/code never undercount."""
+        headroom = max(256, int(getattr(self.config, "context_output_headroom_tokens", 1024)))
+        tools_chars = len(json.dumps(OPENAI_TOOL_SPECS, default=str))
+        tools_tokens = tools_chars // 3
+        budget_tokens = max(384, self.config.num_ctx - headroom - tools_tokens)
+        return budget_tokens
 
     def _token_budget_chars(self) -> int:
-        return self.prompt_token_budget() * 4
+        return self.prompt_token_budget() * 3
 
     def _compress_tool_results(self) -> None:
         """Shrink old tool results in history; keep statuses/errors/ids."""

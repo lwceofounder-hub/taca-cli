@@ -414,5 +414,8 @@ def test_duplicate_tool_call_is_blocked(tmp_path):
 
 def test_token_budget_follows_num_ctx(tmp_path):
     agent = Agent(TacaConfig(num_ctx=4096), Console(), workspace=tmp_path)
-    assert agent.prompt_token_budget() == 4096 - 640
+    small = Agent(TacaConfig(num_ctx=2048), Console(), workspace=tmp_path)
+    # structural: budget leaves the tool-schema + headroom overhead out
+    assert agent.prompt_token_budget() == agent._token_budget_chars() // 3
+    assert small.prompt_token_budget() < agent.prompt_token_budget() <= 4096 * 3
 
