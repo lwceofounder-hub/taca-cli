@@ -303,8 +303,12 @@ class Agent:
                     )
                     return
                 self._trim()
+            self.awaiting_continue = True  # /continue grants a fresh budget
             self.console.print(
-                f"[yellow]Reached max_turns ({max_turns}); stopping. /clear to reset context.[/yellow]"
+                f"[yellow]Reached max_turns ({max_turns}); task paused — not a "
+                "context issue. [bold]/continue[/bold] resumes with a fresh turn "
+                f"budget ({max_turns} more). Raise max_turns in "
+                "~/.taca/config.json for longer tasks.[/yellow]"
             )
         finally:
             self.busy = False
@@ -889,6 +893,22 @@ class Agent:
         except Exception:
             return False
         return False
+
+    def set_context(self, num_ctx: int) -> None:
+        """Change the served context window (applies on the next request)."""
+        num_ctx = int(num_ctx)
+        if num_ctx < 1024:
+            self.console.print("[red]Context must be at least 1024 tokens.[/red]")
+            return
+        old = self.config.num_ctx
+        self.config.num_ctx = num_ctx
+        self._ctx_ensured = False  # re-ensure on the next request
+        self.console.print(
+            f"[green]Context set to {num_ctx} tokens ({num_ctx // 1024}k) — was {old}. "
+            "Applies on the next request; larger windows cost more RAM.[/green]"
+        )
+        from .debuglog import dlog
+        dlog("context", f"num_ctx {old} -> {num_ctx}")
 
     def unload_model(self) -> None:
         self._ctx_ensured = False

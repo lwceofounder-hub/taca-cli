@@ -26,7 +26,7 @@ class TacaConfig:
     base_url: str = DEFAULT_BASE_URL
     api_key: str = field(default_factory=lambda: os.environ.get("TACA_API_KEY", "not-needed"))
     approval_mode: str = "ask"
-    max_turns: int = 20
+    max_turns: int = 40
     max_context_chars: int = 60_000  # ~16k tokens; fits 24GB VRAM alongside a 30B q4 model
     auto_compact: bool = True  # summarize history at 75% of the context budget
     system_prompt: str = ""
@@ -38,6 +38,13 @@ class TacaConfig:
     tool_result_history_chars: int = 4_000  # tool results in history get compressed to this
     keep_alive_seconds: int = 300  # unload after this many idle seconds (0 = never)
     autosave_session: bool = True  # keep the conversation per-workspace, resume next launch
+
+    def save(self, path: Path | str | None = None) -> None:
+        """Persist the current configuration to ~/.taca/config.json."""
+        from dataclasses import asdict
+        path = Path(path) if path else config_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(asdict(self), indent=2), encoding="utf-8")
 
     @classmethod
     def from_file(cls, path: Path | str | None = None) -> "TacaConfig":

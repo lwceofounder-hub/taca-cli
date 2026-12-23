@@ -33,7 +33,7 @@ from .agent import (
     Agent, list_sessions, load_session, load_session_from_path,
     named_session_path, save_session, save_session_named, session_path,
 )
-from .config import TacaConfig
+from .config import TacaConfig, config_path
 from .tools.base import truncate
 
 app = typer.Typer(
@@ -52,6 +52,7 @@ SLASH_COMMANDS = {
     "/ask": "require confirmation again",
     "/continue": "resume a paused task after a declined action",
     "/compact": "summarize history to reclaim context",
+    "/context <8k|16k|32k>": "set the model context window",
     "/session <name>": "save the session now (with a name → named snapshot)",
     "/resume [name|n]": "list saved sessions, or resume one into the live session",
     "/unload": "ask Ollama to free the model's RAM now",
@@ -1054,6 +1055,21 @@ def _handle_slash(agent: Agent, config: TacaConfig, line: str, console=None) -> 
     parts = line.split(maxsplit=1)
     command, argument = parts[0].lower(), (parts[1].strip() if len(parts) > 1 else "")
 
+    if command == "/context":
+        parse = (argument.strip().lower() or "")
+        sizes = {"4k": 4096, "8k": 8192, "16k": 16384, "32k": 32768}
+        if parse in sizes:
+            agent.set_context(sizes[parse])
+            config.save()
+            console.print(f"[dim]saved to {config_path()} [/dim]" if False else "[dim]saved to ~/.taca/config.json[/dim]")
+        elif not parse:
+            console.print(f"[cyan]current context: {config.num_ctx} tokens[/cyan] — choose with /context 4k|8k|16k|32k")
+        elif parse.isdigit():
+            agent.set_context(int(parse))
+            config.save()
+        else:
+            console.print(f"[red]Unknown size '{escape(parse)}'[/red] — use /context 4k|8k|16k|32k")
+        return False
     if command in ("/exit", "/quit"):
         console.print("[dim]bye.[/dim]")
         return True
