@@ -27,6 +27,7 @@ class TacaConfig:
     api_key: str = field(default_factory=lambda: os.environ.get("TACA_API_KEY", "not-needed"))
     approval_mode: str = "ask"
     max_turns: int = 20
+    max_auto_continues: int = 3  # fresh turn budgets auto-granted per task before it pauses on the budget
     max_context_chars: int = 60_000  # ~16k tokens; fits 24GB VRAM alongside a 30B q4 model
     auto_compact: bool = True  # summarize history at 75% of the context budget
     system_prompt: str = ""
@@ -36,6 +37,7 @@ class TacaConfig:
     num_ctx: int = 4096  # Ollama context window (tokens) — RAM vs long-task length tradeoff
     context_output_headroom_tokens: int = 640  # reserved for generation within num_ctx
     tool_result_history_chars: int = 4_000  # tool results in history get compressed to this
+    compact_ledger_chars: int = 1600  # auto-compact resumes from a CTXL ledger at most this big
     keep_alive_seconds: int = 300  # unload after this many idle seconds (0 = never)
     autosave_session: bool = True  # keep the conversation per-workspace, resume next launch
 
@@ -70,6 +72,14 @@ class TacaConfig:
             self.max_turns = max(1, int(self.max_turns))
         except (TypeError, ValueError):
             self.max_turns = 20
+        try:
+            self.max_auto_continues = max(0, int(self.max_auto_continues))
+        except (TypeError, ValueError):
+            self.max_auto_continues = 3
+        try:
+            self.compact_ledger_chars = max(300, int(self.compact_ledger_chars))
+        except (TypeError, ValueError):
+            self.compact_ledger_chars = 1600
         try:
             self.max_context_chars = max(10_000, int(self.max_context_chars))
         except (TypeError, ValueError):

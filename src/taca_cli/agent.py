@@ -60,6 +60,10 @@ You work on the user's project at {workspace}.
 
 Guidelines:
 - Use the provided tools to inspect and modify files. Paths are workspace-relative.
+- On a new or large codebase, run `map_project` FIRST — its compact symbol
+  index answers "what is this project / where does X live" in one call; use
+  `read_file` slices and `grep_search` for the rest instead of many blind
+  `list_dir` round-trips.
 - New projects always live in a folder named after the project. Prefer the \
 `create_project` tool when a template fits; for other stacks, create that \
 folder yourself (write paths like `my-project/...`) and never scatter project \
@@ -245,71 +249,96 @@ class Agent:
         self.messages.append({"role": "user", "content": user_input})
         self._enforce_budget()
         max_turns = self.config.max_turns
+        auto_left = max(0, int(getattr(self.config, "max_auto_continues", 3)))
+        auto_used = 0
         cancelled = False
         try:
-            for _turn in range(1, max_turns + 1):
+            while True:
+                for _turn in range(1, max_turns + 1):
+                    if self.cancel_requested.is_set():
+                        cancelled = True
+                        break
+                    self._enforce_budget()
+                    text, tool_calls = self._chat_stream()
+                    if not tool_calls:
+                        if not text:
+                            # empty response could be a transient server hiccup;
+                            # drop the user message so /continue can retry cleanly
+                            self.messages.pop()
+                            return
+                        self.messages.append({"role": "assistant", "content": text})
+                        # A turn that ends mid-sentence (e.g. 'now wiring a testable
+                        # "') usually means the engine swallowed its tool call — the
+                        # chain would idle with the task unfinished. Nudge the model
+                        # to continue and re-emit the call (bounded).
+                        probe = text.rstrip()
+                        ends = probe[-1:] if probe else ""
+                        # Only mid-task: a first turn with no tool call is just the
+                        # model asking/answering, not a swallowed tool call.
+                        # Backtick = the reply ends with a code span — that is
+                        # how completed reports end ("outputs `Hello`"), and
+                        # nudging on it forces a pointless turn the model then
+                        # often answers with empties.
+                        if (ends and ends not in (".", "!", "?", "?", ")", "]", "…", ":", ";", ",", "\n", "`")
+                                and getattr(self, "_saw_tool_turn", False)
+                                and self._continuations < 2):
+                            self._continuations += 1
+                            from .debuglog import dlog
+                            dlog("agent", "turn looked truncated; nudging continuation %d" % self._continuations)
+                            self.messages.append({
+                                "role": "user",
+                                "content": ("Your reply stopped mid-sentence before issuing the tool "
+                                            "call. Do NOT re-read files or repeat earlier tool calls; "
+                                            "take the very next unresolved step and issue exactly one "
+                                            "new tool call in the proper format."),
+                            })
+                            continue
+                        return
+                    self.messages.append({
+                        "role": "assistant",
+                        "content": text or None,
+                        "tool_calls": tool_calls,
+                    })
+                    self._saw_tool_turn = True
+                    for call in tool_calls:
+                        self.messages.append({
+                            "role": "tool",
+                            "tool_call_id": call["id"],
+                            "content": self._execute_tool_call(call),
+                        })
+                    if self._denied:
+                        self.awaiting_continue = True
+                        self.console.print(
+                            "[yellow]Paused — action declined. Reply with an instruction, "
+                            "or [bold]/continue[/bold] to resume.[/yellow]"
+                        )
+                        return
+                    self._trim()
                 if self.cancel_requested.is_set():
                     cancelled = True
                     break
-                self._enforce_budget()
-                text, tool_calls = self._chat_stream()
-                if not tool_calls:
-                    if not text:
-                        # empty response could be a transient server hiccup;
-                        # drop the user message so /continue can retry cleanly
-                        self.messages.pop()
-                        return
-                    self.messages.append({"role": "assistant", "content": text})
-                    # A turn that ends mid-sentence (e.g. 'now wiring a testable
-                    # "') usually means the engine swallowed its tool call — the
-                    # chain would idle with the task unfinished. Nudge the model
-                    # to continue and re-emit the call (bounded).
-                    probe = text.rstrip()
-                    ends = probe[-1:] if probe else ""
-                    # Only mid-task: a first turn with no tool call is just the
-                    # model asking/answering, not a swallowed tool call.
-                    if (ends and ends not in (".", "!", "?", "?", ")", "]", "…", ":", ";", ",", "\n")
-                            and getattr(self, "_saw_tool_turn", False)
-                            and self._continuations < 2):
-                        self._continuations += 1
-                        from .debuglog import dlog
-                        dlog("agent", "turn looked truncated; nudging continuation %d" % self._continuations)
-                        self.messages.append({
-                            "role": "user",
-                            "content": ("Your reply stopped mid-sentence before issuing the tool "
-                                        "call. Do NOT re-read files or repeat earlier tool calls; "
-                                        "take the very next unresolved step and issue exactly one "
-                                        "new tool call in the proper format."),
-                        })
-                        continue
-                    return
-                self.messages.append({
-                    "role": "assistant",
-                    "content": text or None,
-                    "tool_calls": tool_calls,
-                })
-                self._saw_tool_turn = True
-                for call in tool_calls:
-                    self.messages.append({
-                        "role": "tool",
-                        "tool_call_id": call["id"],
-                        "content": self._execute_tool_call(call),
-                    })
-                if self._denied:
-                    self.awaiting_continue = True
+                # The budget ran out while the model was still issuing tool calls:
+                # grant a fresh budget automatically (bounded), and only pause
+                # once the auto-continues are spent.
+                if auto_left > 0:
+                    auto_left -= 1
+                    auto_used += 1
                     self.console.print(
-                        "[yellow]Paused — action declined. Reply with an instruction, "
-                        "or [bold]/continue[/bold] to resume.[/yellow]"
+                        f"[dim]Turn budget ({max_turns} turns) spent — auto-continuing "
+                        f"the task, {auto_left} auto-continues left…[/dim]"
                     )
-                    return
-                self._trim()
-            self.awaiting_continue = True  # /continue grants a fresh budget
-            self.console.print(
-                f"[yellow]Reached max_turns ({max_turns}); task paused — not a "
-                "context issue. [bold]/continue[/bold] resumes with a fresh turn "
-                f"budget ({max_turns} more). Raise max_turns in "
-                "~/.taca/config.json for longer tasks.[/yellow]"
-            )
+                    continue
+                self.awaiting_continue = True  # /continue grants a fresh budget
+                spent = "{d} turns".format(d=max_turns) + (
+                    " (+{n} auto-continues)".format(n=auto_used) if auto_used else ""
+                )
+                self.console.print(
+                    f"[yellow]Task paused after {spent} — not a context issue. "
+                    "[bold]/continue[/bold] resumes with a fresh turn budget "
+                    f"({max_turns} more). Raise max_turns / max_auto_continues in "
+                    "~/.taca/config.json for longer tasks.[/yellow]"
+                )
+                break
         finally:
             self.busy = False
             if not cancelled and not self.cancel_requested.is_set():
@@ -359,18 +388,21 @@ class Agent:
             self._ctx_ensuring = False
 
     def _chat_stream(
-        self, tools: list | None = OPENAI_TOOL_SPECS, quiet: bool = False
+        self, tools: list | None = OPENAI_TOOL_SPECS, quiet: bool = False,
+        messages: list[dict] | None = None,
     ) -> tuple[str, list[dict]]:
         self._ensure_context()
-        kwargs: dict = {"model": self.model, "messages": self.messages, "stream": True}
+        wire = self.messages if messages is None else messages
+        kwargs: dict = {"model": self.model, "messages": wire, "stream": True}
         if tools:
             kwargs["tools"] = tools
         last_exc: Exception | None = None
         self._api_failed = False
         self._clear_nudge()
         from .debuglog import dlog
-        dlog("perf", "request prompt_len=%d chars (~%d tokens) turns=%d" % (
-            self._size(), self._size() // 4, len(self.messages)))
+        size = sum(len(str(m.get("content") or "")) for m in wire)
+        dlog("perf", "request prompt_len=%d chars (~%d tokens @2.6/tok) turns=%d" % (
+            size, size * 3 // 8, len(wire)))
         stream_start = time.monotonic()
         for attempt in range(1, MAX_RETRIES + 1):
             if self.cancel_requested.is_set():
@@ -439,22 +471,22 @@ class Agent:
                     time.sleep(min(1 * attempt, 3))
                     self._tool_parse_nudge()
                 else:
-                    # empty turns usually mean the model session is wedged or
-                    # mid-load. Back off; after two in a row bounce the model
-                    # (unload; the next attempt reloads fresh) instead of
-                    # hammering a dead session.
+                    # Live evidence (run-20261223-214927.log): fresh reloads do
+                    # NOT cure empty turns — an attempt came back empty 60s
+                    # after a bounce, so the unload/reload dance costs a minute
+                    # and achieves nothing. Nudge instead (the same cure as the
+                    # parse family): make the retry non-identical so the model
+                    # re-answers. Give-up keeps its one final clean bounce.
                     from .debuglog import dlog
                     dlog("agent", "empty response (attempt %d/%d)" % (attempt, MAX_RETRIES))
                     if self._empty_streak >= 2:
-                        dlog("agent", "bouncing the model after %d empty responses" % self._empty_streak)
-                        time.sleep(1)
-                        # unload + wait through the reload, then re-ensure the
-                        # 16k context: a fresh default load serves 4096, which
-                        # chokes the very prompt that wedged things.
-                        self.unload_model()
-                        time.sleep(1)
-                        self._ensure_context_now()
-                        continue  # don't consume an attempt on a dead session
+                        # an empty turn can be context overflow in disguise
+                        # (the tokenizer packs ~2.6 chars/token, not 4): shrink
+                        # the request so the nudged retry has room instead of
+                        # growing it further
+                        self._compress_tool_results()
+                    if self._nudge_index is None:
+                        self._empty_nudge()
                     time.sleep(min(2 * attempt, 6))
                 self.console.print(
                     f"[dim]Bad turn ({reason}); retrying (attempt {attempt}/{MAX_RETRIES})...[/dim]"
@@ -482,6 +514,9 @@ class Agent:
             # budget, before surfacing the give-up to the user.
             self._giveup_bounces = getattr(self, "_giveup_bounces", 0) + 1
             dlog("agent", "parse give-up → bouncing model for a final clean retry")
+            self.console.print(
+                "[dim]parse errors persist — bouncing the model for a final clean retry[/dim]"
+            )
             self.unload_model()
             time.sleep(1)
             self._ensure_context_now()
@@ -511,6 +546,24 @@ class Agent:
             "content": (
                 "Your previous tool call was rejected by the server (missing/malformed "
                 "call wrapper)." + detail + " Emit the SAME tool call again, carefully "
+                "in the proper function-call format."
+            ),
+        })
+        self._nudge_index = len(self.messages) - 1
+
+    def _empty_nudge(self) -> None:
+        """After an empty turn: nudge the model to actually answer. The retry
+        must differ from a request that produced nothing (identical repeats
+        keep producing nothing)."""
+        if self._nudge_index is not None:
+            return
+        self.messages.append({
+            "role": "user",
+            "content": (
+                "Your previous reply came back EMPTY (no text and no tool call — the "
+                "server swallowed it). Do not repeat earlier tool calls when they "
+                "already succeeded. Either finish the task with the answer, or take "
+                "the very next unresolved step and issue exactly one new tool call "
                 "in the proper function-call format."
             ),
         })
@@ -638,10 +691,19 @@ class Agent:
             except ToolError:
                 preview = None
         if preview:
-            self.console.print(
-                Panel(escape(str(preview)) if preview else "(no changes)",
-                      title=f"preview: {spec.name}", border_style="yellow")
-            )
+            info = self._diff_block(str(preview), self._DIFF_PREVIEW)
+            if info["rows"]:
+                from rich.console import Group
+                self.console.print(Panel(
+                    Group(*info["rows"]),
+                    title=f"preview: {spec.name} — [green]+{info['added']}[/green] [red]-{info['removed']}[/red]",
+                    border_style="yellow",
+                ))
+            else:
+                self.console.print(
+                    Panel(escape(str(preview)) if preview else "(no changes)",
+                          title=f"preview: {spec.name}", border_style="yellow")
+                )
         else:
             shown = spec.preview_arg(args) if spec.preview_arg else json.dumps(args, default=str)
             self.console.print(f"  [yellow]{escape(str(shown)[:400])}[/yellow]")
@@ -786,35 +848,232 @@ class Agent:
         if self._size() > int(budget * 0.75):
             self.compact()
 
+    # -- CTXL: machine-only conversation ledger -------------------------------
+    # History is compressed into dense single-letter records (state, not
+    # prose). Output size depends on TASK STATE, not history volume, so it
+    # scales to arbitrarily large tasks/codebases: contents are never kept —
+    # the ledger stores paths + pointer facts and the agent re-reads files
+    # with its tools when detail is needed again.
+
+    _LEDGER_TAGS = tuple("GXNAEK")
+
+    _LEDGER_PROMPT = (
+        "Compress the ENTIRE conversation above into a machine state ledger. "
+        "Reply ONLY with ledger records, one per line: tag|data — tags:\n"
+        "G|goal (under 40 chars)\n"
+        "X|finished step (under 40 chars, verb first)\n"
+        "N|next unresolved step (verb first)\n"
+        "A|path|fact — a hard fact about a file worth keeping (symbol, key "
+        "line, contract); 'A|repo|fact' for a repo-wide fact; path short, "
+        "dirs abbreviated (s/t/m.py)\n"
+        "E|path|error-token|+ (resolved) or ! (unresolved)\n"
+        "K|name=value — a decision, constant or command that still matters\n"
+        "Rules: NO prose, NO articles, NO code, NO quotes. Abbreviate "
+        "ruthlessly; omit anything re-derivable by reading the file or repo; "
+        "merge similar facts; total output under 1200 chars. Facts that save "
+        "a future re-read of the same file (key symbols/signatures) are the "
+        "only A| records worth keeping.\n"
+        "Example:\n"
+        "G|wire CTXL compaction\n"
+        "X|banner shows turns+ctx\n"
+        "X|auto-continue budgets added\n"
+        "N|pty-verify ledger compaction\n"
+        "A|s/t/a.py@agent|compact() 810;_LEDGER at 830\n"
+        "E|tests/t|msg-marker|+\n"
+        "K|compact_ledger_chars=1600"
+    )
+
+    _CTX_HEADER = (
+        "CTX machine-ledger from prior work (G=goal X=done N=next "
+        "A|path|=kept file fact E|path|err|+/!=fixed/unresolved K=name=value; "
+        "verify file state with tools, re-read for details):\n"
+    )
+
+    @classmethod
+    def _ledger_shaped(cls, text: str) -> bool:
+        """Heuristic: every line starts 'TAG|' with a known tag."""
+        lines = [ln.strip() for ln in text.strip().splitlines() if ln.strip()]
+        return (
+            len(lines) >= 1
+            and all(ln.split("|", 1)[0] in cls._LEDGER_TAGS for ln in lines)
+            and any(ln.startswith(("G|", "X|", "N|")) for ln in lines)
+        )
+
+    def _ledger_request(self, repair: bool = False) -> dict:
+        nudge = (
+            "\nYour previous reply broke the format. Resend it as ledger "
+            "records only (tag|data lines, tags G X N A E K), nothing else."
+            if repair else ""
+        )
+        return {"role": "user", "content": self._LEDGER_PROMPT + nudge}
+
+    @staticmethod
+    def _strip_fences(text: str) -> str:
+        t = text.strip()
+        if t.startswith("```"):
+            t = t.lstrip("`").lstrip(" \t\r\n")
+            close = t.rfind("```")
+            t = t[:close] if close != -1 else t
+        return t.strip()
+
+    def _summarizer_transcript(self, factor: float = 1.0, overhead: int = 0) -> str:
+        """The transcript fed to the compactor, capped so the ENTIRE summarize
+        request always fits the model's context window. Real token density of
+        code/JSON history is ~2.6 chars/token — chars÷4 underestimates, and
+        the first version of this cap budgeted only the transcript while the
+        ledger prompt + prior ledger rode on top (~+1.1k tokens), which still
+        overflowed num_ctx 8192 and returned EMPTY forever
+        (run-20261224-091835.log). Cap = (num_ctx − headroom) × 3 × 0.8 ×
+        factor − overhead; when over, keep the head (the goal) and the tail
+        (the freshest state), drop the middle."""
+        parts = [
+            f"[{m['role']}]: {truncate(str(m.get('content') or self._call_summary(m)), 800)}"
+            for m in self.messages
+        ]
+        headroom = max(256, int(getattr(self.config, "context_output_headroom_tokens", 1024)))
+        total = int((self.config.num_ctx - headroom) * 3.0 * 0.8 * factor)
+        cap = max(2000, total - max(0, overhead))
+        text = "\n".join(parts)
+        if len(text) <= cap:
+            return text
+        head = int(cap * 0.25)
+        dropped = len(text) - cap
+        return (
+            text[:head].rsplit("\n", 1)[0]
+            + f"\n…[{dropped:,} chars of history dropped]…\n"
+            + text[-(cap - head):].lstrip("\n")
+        )
+
+    @classmethod
+    def _extract_ledger(cls, text: str) -> str:
+        """Weak models often wrap the records in prose ('Sure, here is the'
+        state...). Pull every TAG|record line out of any reply; only accept
+        when enough real records survive."""
+        records = []
+        for ln in text.splitlines():
+            ln = ln.strip()
+            tag = ln.split("|", 1)[0]
+            if "|" in ln and tag in cls._LEDGER_TAGS:
+                records.append(ln)
+        if len(records) >= 2 and any(r.startswith(("G|", "X|", "N|")) for r in records):
+            return "\n".join(records)
+        return ""
+
+    def _prior_ledger(self) -> str:
+        """The CTXL body of the previous compaction, if any. Fed back into the
+        summarizer so accumulated project/task facts merge forward instead of
+        being rediscovered every compaction round."""
+        for m in self.messages:
+            content = str(m.get("content") or "")
+            if m.get("role") == "user" and self._CTX_HEADER[:12] in content:
+                body = content.split(self._CTX_HEADER, 1)[-1]
+                return body.rsplit("\n\nContinue", 1)[0].strip()
+        return ""
+
+    def _ledger_request(self, repair: bool = False, prior: str = "",
+                        transcript: str = "") -> dict:
+        nudge = (
+            "\nYour previous reply broke the format. Resend it as ledger "
+            "records only (tag|data lines, tags G X N A E K), nothing else."
+            if repair else ""
+        )
+        prior_block = (
+            "A PRIOR LEDGER follows. Carry its A| (file facts) and K| "
+            "(decisions) records forward UNCHANGED; refresh X|/E|/N| to the "
+            "current state; add what the new turns learned.\n"
+            + prior.strip() + "\n\n"
+        ) if prior.strip() else ""
+        body = prior_block + self._LEDGER_PROMPT + nudge
+        if transcript:
+            # the summarize request is a STANDALONE bounded message — the live
+            # conversation must never ride along unbounded (it overflowed the
+            # model window and the compactor answered empty forever)
+            body += "\n\nTRANSCRIPT OF THE CONVERSATION TO COMPRESS:\n" + transcript
+        return {"role": "user", "content": body}
+
+    def _fallback_handoff(self, transcript: str) -> str:
+        """When the summarizer fails twice, the resume context still needs to
+        be actionable. Include facts taca can extract WITHOUT the model: the
+        original request, the file trail, and the last activity — a bare
+        truncated transcript read as 'no prior context' to the model."""
+        first_user = next((str(m.get("content") or "") for m in self.messages
+                           if m.get("role") == "user"), "")
+        trail: list = []
+        for m in self.messages:
+            for tc in (m.get("tool_calls") or []):
+                fn = tc.get("function", {}).get("name", "?")
+                if fn in ("write_file", "edit_file"):
+                    try:
+                        args = json.loads(tc.get("function", {}).get("arguments") or "{}")
+                    except ValueError:
+                        args = {}
+                    trail.append(f"{fn}({args.get('path', '?')})")
+                else:
+                    trail.append(fn)
+        facts = [
+            "FACTS extracted by taca (deterministic, trustworthy):",
+            "ORIGINAL TASK: " + truncate(first_user, 300),
+            "TOOL TRAIL (early→late): " + (" → ".join(trail[:14]) if trail else "(none)"),
+        ]
+        return "\n".join(facts) + "\nHISTORY EXCERPT:\n" + truncate(transcript, 6000)
+
     def compact(self, label: str = "Compacting conversation") -> None:
-        """Summarize the conversation into a compact handoff."""
+        """Compress history into the CTXL machine ledger (state, not prose),
+        bounded by config.compact_ledger_chars so the resumed context is tiny
+        no matter how much history there was. Falls back to a plain-truncation
+        handoff if the model can't emit the grammar."""
         if len(self.messages) < 2:
             self.console.print("[dim]Nothing to compact.[/dim]")
             return
         self.ensure_system()
         before = self._size()
-        transcript = "\n".join(
-            f"[{m['role']}]: {truncate(str(m.get('content') or self._call_summary(m)), 800)}"
-            for m in self.messages
-        )
-        self.messages.append({
-            "role": "user",
-            "content": "Summarize the conversation above into a concise handoff: goals, "
-                       "files touched, changes made, remaining work. No commentary.",
-        })
-        self._compacting = True
-        self._compacting_label = label
-        self._compacting_started = time.monotonic()
-        try:
-            summary, _ = self._chat_stream(tools=None, quiet=True)
-        finally:
-            self._compacting = False
-        handoff = summary.strip() or truncate(transcript, 8000)
+        # first attempt gets the full transcript; the repair attempt gets a
+        # smaller one (the empty-turn nudges grow the request, and a request
+        # that just overflowed must shrink, not grow). The request overhead
+        # (ledger prompt + prior ledger + nudge slop) rides on top of the
+        # transcript, so the transcript budget is window-safe total MINUS it.
+        prior = self._prior_ledger()
+        request_overhead = len(prior) + len(self._LEDGER_PROMPT) + 400
+        for attempt, factor in ((False, 1.0), (True, 0.6)):
+            transcript = self._summarizer_transcript(factor, overhead=request_overhead)
+            self._compacting = True
+            self._compacting_label = label
+            self._compacting_started = time.monotonic()
+            try:
+                ledger, _ = self._chat_stream(
+                    tools=None, quiet=True,
+                    messages=[
+                        {"role": "system", "content": self.system_prompt()},
+                        self._ledger_request(repair=attempt, prior=prior, transcript=transcript),
+                    ],
+                )
+            finally:
+                self._compacting = False
+            ledger = self._strip_fences(ledger)
+            if not self._ledger_shaped(ledger):
+                # chatty wrapper prose around clean records is common — strip it
+                ledger = self._extract_ledger(ledger)
+            if self._ledger_shaped(ledger):
+                break
+        else:
+            handoff = self._fallback_handoff(transcript)
+            self.messages = [
+                {"role": "system", "content": self.system_prompt()},
+                {"role": "user", "content": f"Earlier work summary:\n{handoff}\n\nContinue from here."},
+            ]
+            self.console.print(
+                f"[dim]compacted {before:,} → {len(handoff):,} chars (prose fallback)[/dim]"
+            )
+            return
+        cap = max(300, int(getattr(self.config, "compact_ledger_chars", 1600) or 1600))
+        ledger = truncate(ledger, cap).strip()
         self.messages = [
             {"role": "system", "content": self.system_prompt()},
-            {"role": "user", "content": f"Earlier work summary:\n{handoff}\n\nContinue from here."},
+            {"role": "user", "content": self._CTX_HEADER + ledger + "\n\nContinue the task."},
         ]
-        self.console.print(f"[dim]compacted {before:,} → {len(handoff):,} chars[/dim]")
+        from .debuglog import dlog
+        dlog("compact", "ledger %d chars" % len(ledger))
+        self.console.print(f"[dim]compacted {before:,} → {len(ledger):,} chars (CTX ledger)[/dim]")
 
     @staticmethod
     def _call_summary(message: dict) -> str:
@@ -956,7 +1215,74 @@ class Agent:
         self.model = model
         self.console.print(f"[green]Model set to {self.model}[/green]")
 
+    # -- diff rendering --------------------------------------------------------
+    # Claude-CLI-style colored diffs: added lines on a green background,
+    # removed lines on a red background, context dim.
+
+    _DIFF_SHOWN = 60     # rows shown in tool output
+    _DIFF_PREVIEW = 150  # rows shown in the approval preview panel
+
+    @classmethod
+    def _diff_block(cls, diff: str, max_lines: int) -> dict:
+        rows: list = []
+        added = removed = hidden = 0
+        if not diff or not diff.strip():
+            return {"rows": rows, "added": 0, "removed": 0, "hidden": 0}
+        new_file = not (diff.lstrip().startswith("---") or "@@" in diff[:2000])
+        for ln in diff.splitlines():
+            if not ln.strip():
+                continue
+            if len(rows) >= max_lines:
+                hidden += 1
+                continue
+            row = " " + ln[:240]
+            if ln.startswith(("---", "+++", "@@")) or (new_file and ln.startswith("(")):
+                rows.append(Text(row, "dim"))
+            elif not new_file and ln.startswith("-"):
+                removed += 1
+                rows.append(Text(row, "white on red"))
+            elif new_file or ln.startswith("+"):
+                added += 1
+                rows.append(Text(" " + (ln[1:] if not new_file else ln)[:240], "black on green"))
+            else:
+                rows.append(Text(row, "dim"))
+        return {"rows": rows, "added": added, "removed": removed, "hidden": hidden}
+
+    def _print_file_change(self, data: dict) -> None:
+        """⏺ tool summary plus the Claude-style colored diff."""
+        from rich.console import Group
+        info = self._diff_block(str(data.get("diff") or ""), self._DIFF_SHOWN)
+        counts = f"[green]+{info['added']}[/green] [red]-{info['removed']}[/red]"
+        self.console.print(f"  ⏺ [cyan]{escape(str(data.get('path') or ''))}[/cyan] "
+                           f"[dim]{data.get('action', 'updated')}[/dim] · {counts}")
+        if not info["rows"]:
+            return
+        parts = list(info["rows"])
+        if info["hidden"]:
+            parts.append(Text(f"  … +{info['hidden']} more lines — full result went to the model", "dim"))
+        self.console.print(Group(*parts))
+
     def _print_tool_output(self, rendered: str) -> None:
+        try:
+            data = json.loads(rendered)
+        except ValueError:
+            data = None
+        if isinstance(data, dict) and str(data.get("diff") or "").strip():
+            self._print_file_change(data)
+            return
+        if isinstance(data, dict) and str(data.get("map") or "").strip():
+            info = data
+            counts = f"{info.get('file_count', 0)} files · {info.get('symbol_count', 0)} symbols"
+            self.console.print(
+                f"  ⏺ map {escape(str(info.get('root') or '.'))} — [cyan]{counts}[/cyan]"
+                + ("[dim] · truncated[/dim]" if info.get("files_truncated") else "")
+            )
+            from rich.console import Group
+            rows = [Text(" " + ln, "bright_black" if not ln.startswith("  ") and ln and not ln.endswith(":")
+                         else "white" if ln.endswith(":") else "bright_blue")
+                    for ln in str(info["map"]).splitlines()]
+            self.console.print(Group(*rows))
+            return
         lines = rendered.splitlines()
         if len(rendered) > 600:
             last = lines[-1][:180] if lines else ""

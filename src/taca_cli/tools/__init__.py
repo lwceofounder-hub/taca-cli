@@ -13,6 +13,7 @@ from typing import Callable
 from .base import ToolError
 from .errors import scan_errors
 from .fs import edit_file, grep_search, list_dir, read_file, write_file
+from .map import project_map
 from .scaffold import TEMPLATES, create_project
 from .shell import run_shell
 from .web import fetch_url, web_search
@@ -70,6 +71,23 @@ def build_tools() -> list[ToolSpec]:
                 },
             },
             handler=list_dir,
+        ),
+        ToolSpec(
+            name="map_project",
+            description=(
+                "Compact symbol index of the workspace (signatures only: "
+                "classes/functions/types per file; no bodies). On large codebases "
+                "run this FIRST to orient yourself — it answers 'what is this "
+                "project and where does X live' in one call instead of many "
+                "list_dir/grep round-trips."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Subdirectory or single file to map (default: workspace root)."},
+                },
+            },
+            handler=project_map,
         ),
         ToolSpec(
             name="write_file",

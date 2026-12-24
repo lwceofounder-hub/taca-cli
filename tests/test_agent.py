@@ -204,11 +204,40 @@ def test_max_turns_stops_loop(tmp_path):
         FakeEvent(_delta(tool_calls=[_tc(0, arguments='{"path": "nope.txt"}')])),
     ]
     agent = Agent(
-        TacaConfig(approval_mode="auto", max_turns=2), Console(), workspace=tmp_path
+        TacaConfig(approval_mode="auto", max_turns=2, max_auto_continues=0),
+        Console(),
+        workspace=tmp_path,
     )
     agent.client = FakeClient([tool_cycle] * 10)
     agent.run("loop me")
     assert len([m for m in agent.messages if m["role"] == "assistant"]) == 2
+    assert agent.awaiting_continue  # paused, /continue grants a fresh budget
+
+
+def test_max_turns_auto_continues_then_pauses(tmp_path):
+    """With an auto-continue budget the loop keeps going: it only pauses after
+    every granted budget is spent mid-work."""
+    tool_cycle = [
+        FakeEvent(_delta(tool_calls=[_tc(0, call_id="cx", name="read_file")])),
+        FakeEvent(_delta(tool_calls=[_tc(0, arguments='{"path": "nope.txt"}')])),
+    ]
+    agent = Agent(
+        TacaConfig(approval_mode="auto", max_turns=2, max_auto_continues=2),
+        Console(),
+        workspace=tmp_path,
+    )
+    agent.client = FakeClient([tool_cycle] * 20)
+    agent.run("loop me")
+    # 2 turns x (1 + 2 auto-continues) before the pause
+    assert len([m for m in agent.messages if m["role"] == "assistant"]) == 6
+    assert agent.awaiting_continue
+    # /continue grants a fresh budget: a new run() with its full
+    # (1 + max_auto_continues) budget again — 6 more turns, then it
+    # pauses once more
+    agent.awaiting_continue = False
+    agent.run("Continue the paused task from where it stopped.")
+    assert len([m for m in agent.messages if m["role"] == "assistant"]) == 12
+    assert agent.awaiting_continue
 
 
 def test_inband_server_parse_error_retries_turn(tmp_path):
@@ -254,7 +283,9 @@ def test_auto_compact_triggers_when_context_heavy(tmp_path):
         [FakeEvent(_delta(tool_calls=[
             _tc(0, call_id="r", name="read_file", arguments='{"path": "big.txt"}'),
         ]))],
-        [FakeEvent(_delta(content="the summary text"))],   # summarizer turn
+        # auto-compact fires after the big read; this turn is the compactor's
+        # ledger, then the loop continues on the CTX-resumed context
+        [FakeEvent(_delta(content="G|read big.txt\nX|read big.txt contents."))],
         [FakeEvent(_delta(content="done after compaction."))],
     ]
     agent.client = FakeClient(turns)
@@ -263,10 +294,57 @@ def test_auto_compact_triggers_when_context_heavy(tmp_path):
 
     assert len(agent.client.calls) == 3
     summarizer = [c for c in agent.client.calls
-                  if "Summarize the conversation above" in " ".join(str(m.get("content") or "") for m in c["messages"])]
+                  if "machine state ledger" in " ".join(str(m.get("content") or "") for m in c["messages"])]
     assert len(summarizer) == 1
     assert "tools" not in summarizer[0]  # summarizer runs without tools
     assert agent.messages[-1]["content"] == "done after compaction."
+    # the resumed context is the tiny CTXL ledger, not the prose summary
+    resumed = [m for m in agent.messages if "CTX machine-ledger" in str(m.get("content") or "")]
+    assert len(resumed) == 1
+
+
+def test_compact_ledger_replaces_history(tmp_path):
+    """compact() resumes from the machine ledger: 2 messages, bounded size."""
+    # run()'s own final answer comes first; the second turn is compact()'s
+    # ledger. Punctuation endings stop the swallow-truncation nudges.
+    agent = build_agent(tmp_path, [
+        [FakeEvent(_delta(tool_calls=[
+            _tc(0, call_id="r", name="read_file", arguments='{"path": "data.txt"}'),
+        ]))],
+        [FakeEvent(_delta(content="data.txt read; payload noted."))],
+        [FakeEvent(_delta(content="G|dig data.txt\nX|read data.txt payload\nN|none\nK|cap=1600."))],
+    ])
+    (tmp_path / "data.txt").write_text("payload")
+    agent.run("read data.txt")
+    agent.compact()
+    assert len(agent.messages) == 2
+    ctx = agent.messages[1]["content"]
+    assert ctx.startswith("CTX machine-ledger")
+    assert "G|dig data.txt" in ctx and "K|cap=1600." in ctx
+    # tiny regardless of prior history size
+    assert len(ctx) < 500
+
+
+def test_compact_falls_back_to_prose_on_bad_ledger(tmp_path, monkeypatch):
+    """A model that won't emit the grammar falls back to a truncated
+    transcript handoff instead of resuming on garbage."""
+    import taca_cli.agent as agent_mod
+    monkeypatch.setattr(agent_mod.time, "sleep", lambda *_: None)  # drop backoff
+    agent = build_agent(tmp_path, [
+        [FakeEvent(_delta(tool_calls=[
+            _tc(0, call_id="r", name="read_file", arguments='{"path": "a.txt"}'),
+        ]))],
+        [FakeEvent(_delta(content="I think the work went quite well."))],
+        [FakeEvent(_delta(content="not a ledger line"))],
+        [FakeEvent(_delta(content="still not a ledger"))],
+    ])
+    (tmp_path / "a.txt").write_text("x" * 200)
+    agent.run("read a.txt")
+    agent.compact()
+    assert len(agent.messages) == 2
+    assert "Earlier work summary" in agent.messages[1]["content"]
+    # two ledger attempts were made (original + repair nudge) before fallback
+    assert len(agent.client.calls) == 4
 
 
 def test_auto_compact_disabled(tmp_path):
@@ -398,6 +476,238 @@ def test_first_turn_plain_answer_is_not_nudged(tmp_path):
     agent.run("run ls")
     assert len(agent.client.calls) == 1  # no bogus continuation
     assert agent.messages[-1]["content"] == "ok, done"
+
+
+def test_code_span_reply_is_not_nudged(tmp_path):
+    """A finished reply ending in a code span (e.g. ... outputs `Hello`) ends
+    with a backtick — that is complete, not mid-sentence; nudging on it would
+    force an extra turn the model answers with empties (post-task loop)."""
+    turns = [
+        [FakeEvent(_delta(tool_calls=[
+            _tc(0, call_id="c0", name="run_shell", arguments='{"cmd": "echo hi"}'),
+        ]))],
+        [FakeEvent(_delta(content="Verified: `run` outputs `Hello, World!`"))],
+    ]
+    agent = build_agent(tmp_path, turns)
+    agent.run("run hello")
+    assert len(agent.client.calls) == 2  # completion turn, no continuation nudge
+    assert not any("stopped mid-sentence" in str(m.get("content") or "")
+                   for c in agent.client.calls for m in c["messages"])
+
+
+def test_empty_turns_nudge_then_give_up(tmp_path, monkeypatch):
+    """Empty turns are nudged (non-identical retry) instead of bouncing the
+    model — a fresh reload provably doesn't cure them but costs ~60s. Give-up
+    still ends the request after its retry budget (+ up to two final bounces)."""
+    import taca_cli.agent as agent_mod
+    monkeypatch.setattr(agent_mod.time, "sleep", lambda *_: None)  # drop backoff
+    bounces = {"n": 0}
+    empty_turns = [[FakeEvent(_delta())] for _ in range(30)]
+    agent = build_agent(tmp_path, empty_turns)
+    agent.unload_model = lambda: None
+    agent._ensure_context_now = lambda: None
+    from taca_cli.agent import MAX_RETRIES
+    # per give-up recursion the 5 attempts are spent on scripted empties;
+    # give-up recurses at most twice, each time re-arming the request
+    agent.run("loop me")
+    assert agent._api_failed
+    assert len(agent.client.calls) == 3 * MAX_RETRIES
+    # every retry after an empty turn carried the repair nudge — retries must
+    # not be identical to a request that produced nothing
+    nudged = [c for c in agent.client.calls
+              if any("came back EMPTY" in str(m.get("content") or "") for m in c["messages"])]
+    assert len(nudged) >= 3
+    # nudges are cleaned once the stream finally succeeds or at give-up
+    assert not any("came back EMPTY" in str(m.get("content") or "") for m in agent.messages)
+
+def test_summarizer_transcript_is_window_bounded(tmp_path):
+    """The compactor's own request must fit the model window: ~20.5k chars of
+    JSON-heavy history is ~8k real tokens, not ~5k — overflow made compaction
+    answer empty forever. The transcript is capped (head+tail, middle dropt)
+    and shrinks 0.6x on the repair attempt."""
+    agent = Agent(
+        TacaConfig(approval_mode="auto", max_turns=5, num_ctx=8192),
+        Console(),
+        workspace=tmp_path,
+    )
+    agent.ensure_system()
+    agent.messages.append({"role": "user", "content": "scan the tree and refactor the parser"})
+    filler = '  "key%d": "%s",\n' % (0, "x" * 90)
+    for i in range(40):
+        agent.messages.append({"role": "tool", "tool_call_id": "t%d" % i,
+                               "content": json.dumps({"entries": [filler * 10]})})
+    full = agent._summarizer_transcript(1.0, overhead=2700)
+    small = agent._summarizer_transcript(0.6, overhead=2700)
+    safe = (8192 - 640) * 3 * 0.8
+    assert len(full) <= safe - 2700
+    assert len(small) <= (safe - 2700) * 0.6 + 2000  # cap floor of 2000
+    assert "chars of history dropped" in full  # mid-history dropped
+    assert "[user]:" in full  # goal (head) kept
+    assert "[tool]:" in full  # freshest tool state (tail) kept
+
+
+def test_compaction_wire_request_is_bounded(tmp_path):
+    """The compactor's WIRE request is the capped transcript as a standalone
+    message — never the live history (which overflowed the window and made
+    compaction answer empty forever)."""
+    agent = Agent(
+        TacaConfig(approval_mode="auto", max_turns=5, num_ctx=8192),
+        Console(),
+        workspace=tmp_path,
+    )
+    agent.ensure_system()
+    agent.messages.append({"role": "user", "content": "CTX machine-ledger from prior work:\nG|old\n\nContinue the task."})
+    for i in range(60):
+        agent.messages.append({"role": "tool", "tool_call_id": "t%d" % i,
+                               "content": json.dumps({"entries": ["x" * 800]})})
+    agent.client = FakeClient([[FakeEvent(_delta(content="G|merged\nX|done\nN|next\n."))]])
+    agent.messages[-1] = {"role": "assistant", "content": "working."}  # tail message
+    agent.compact()
+    safe = (8192 - 640) * 3 * 0.8 + 200  # system prompt + slop
+    for call in agent.client.calls:
+        total = sum(len(str(m.get("content") or "")) for m in call["messages"])
+        assert total <= safe, "compaction request must fit the window"
+
+
+def test_empty_retry_shrinks_oversized_tool_results(tmp_path, monkeypatch):
+    """On the second consecutive empty turn taca compresses tool results so a
+    nudged retry has headroom instead of growing an already-overflowing one."""
+    import taca_cli.agent as agent_mod
+    monkeypatch.setattr(agent_mod.time, "sleep", lambda *_: None)
+    turns = [
+        [FakeEvent(_delta(tool_calls=[
+            _tc(0, call_id="r", name="read_file", arguments='{"path": "big.txt"}'),
+        ]))],
+        [FakeEvent(_delta())],  # empty attempt 1
+        [FakeEvent(_delta())],  # empty attempt 2 → shrink path
+        [FakeEvent(_delta(content="recovered after shrink."))],
+    ]
+    (tmp_path / "big.txt").write_text("y" * 30_000)
+    agent = Agent(
+        TacaConfig(approval_mode="auto", max_turns=5, num_ctx=4096,
+                   tool_result_history_chars=25_000, auto_compact=False),
+        Console(),
+        workspace=tmp_path,
+    )
+    agent.client = FakeClient(turns)
+    agent.ensure_system()
+    agent.run("read big.txt")
+    tool_results = [str(m.get("content") or "") for m in agent.messages if m.get("role") == "tool"]
+    assert tool_results, "tool result must be in history"
+    assert all(len(t) <= 25_000 for t in tool_results)
+    # the successful last turn came after the shrink pass
+    assert agent.messages[-1]["content"] == "recovered after shrink."
+
+
+def test_ledger_extracted_from_chatty_reply(tmp_path):
+    """A weak model wrapping clean ledger records in prose still yields a
+    working CTXL — taca strips the prose and keeps the records."""
+    chatty = (
+        "Sure! Here is the machine ledger of everything:\n"
+        "G|map the BIM viewer\n"
+        "X|read package.json\n"
+        "N|summarize the renderer tree\n"
+        "K|stack=electron+ifc\n"
+        "Let me know if you need anything else!"
+    )
+    assert not Agent._ledger_shaped(chatty)
+    extracted = Agent._extract_ledger(chatty)
+    assert Agent._ledger_shaped(extracted)
+    assert "G|map the BIM viewer" in extracted
+    assert "Let me know" not in extracted
+
+
+def test_compaction_merges_prior_ledger(tmp_path):
+    """Second compaction carries the first ledger's A|/K| records forward —
+    accumulated project knowledge survives compaction rounds."""
+    ledger1 = "G|map project\nX|read pkg.json\nN|inspect renderer\nA|repo|electron+ifc stack\nK|stack=electron"
+    ledger2 = "G|map project\nX|inspect renderer\nN|map main process\nA|repo|electron+ifc stack\nK|stack=electron"
+    agent = build_agent(tmp_path, [
+        [FakeEvent(_delta(tool_calls=[
+            _tc(0, call_id="c0", name="read_file", arguments='{"path": "a.txt"}'),
+        ]))],
+        [FakeEvent(_delta(content="read a.txt; contents here."))],
+        [FakeEvent(_delta(content=ledger1))],          # 1st compaction
+        [FakeEvent(_delta(tool_calls=[
+            _tc(0, call_id="c1", name="read_file", arguments='{"path": "b.txt"}'),
+        ]))],
+        [FakeEvent(_delta(content="read b.txt; more facts."))],
+        [FakeEvent(_delta(content=ledger2))],          # 2nd compaction
+    ])
+    (tmp_path / "a.txt").write_text("a")
+    (tmp_path / "b.txt").write_text("b")
+    agent.run("map the project")
+    agent.compact()
+    # task continues (resumed from ledger), hits budget again, compacts again
+    agent.run("keep going")
+    agent.compact()
+    second = [c for c in agent.client.calls
+              if "A PRIOR LEDGER" in " ".join(str(m.get("content") or "") for m in c["messages"])]
+    assert len(second) == 1
+    assert "A|repo|electron+ifc stack" in " ".join(str(m.get("content") or "") for m in second[0]["messages"])
+    assert "G|map project" in agent.messages[1]["content"]  # resumed on merged ledger
+
+
+def test_fallback_handoff_has_deterministic_facts(tmp_path):
+    """If the summarizer fails twice, the resume context still carries the
+    original task and the tool trail — extracted by taca, not the model."""
+    agent = build_agent(tmp_path, [
+        [FakeEvent(_delta(tool_calls=[
+            _tc(0, call_id="c0", name="write_file",
+                arguments=json.dumps({"path": "hello.py", "content": "x"})),
+        ]))],
+        [FakeEvent(_delta(content="I think the work went quite well."))],
+        [FakeEvent(_delta(content="not a ledger line"))],
+        [FakeEvent(_delta(content="still not a ledger"))],
+    ])
+    agent.run("write hello.py with a greeting")
+    agent.compact()
+    ctx = agent.messages[1]["content"]
+    assert "ORIGINAL TASK: write hello.py with a greeting" in ctx
+    assert "write_file(hello.py)" in ctx
+    assert "HISTORY EXCERPT:" in ctx
+
+
+def test_diff_rows_get_git_style_backgrounds():
+    """Unified diff rows +N → green bg, -N → red bg (Claude-CLI style)."""
+    diff = (
+        "--- a/x.py\n"
+        "+++ b/x.py\n"
+        "@@ -1,3 +1,3 @@\n"
+        "-old = 1\n"
+        "  keep = True\n"
+        "+new = 2\n"
+    )
+    info = Agent._diff_block(diff, 100)
+    assert info["added"] == 1 and info["removed"] == 1 and info["hidden"] == 0
+    styles = [t.style for t in info["rows"]]
+    assert any("black on green" == s for s in styles)
+    assert any("white on red" == s for s in styles)
+    # context + headers stay unstyled-dim
+    assert "dim" in styles
+
+
+def test_diff_new_file_marks_all_lines_added():
+    diff = "(new file) +3 lines\nimport os\nimport sys\n"
+    info = Agent._diff_block(diff, 100)
+    assert info["added"] == 2
+    assert all(t.style == "black on green" for t in info["rows"][1:])
+
+
+def test_tool_output_renders_colored_diff(tmp_path):
+    from io import StringIO
+    agent = build_agent(tmp_path, [])
+    buf = StringIO()
+    agent.console = Console(file=buf, force_terminal=True, color_system="256", width=100)
+    agent._print_tool_output(json.dumps({
+        "path": "x.py", "action": "updated", "size": 10,
+        "diff": "--- a/x.py\n+++ b/x.py\n@@ -1 +1 @@\n-old\n+new\n",
+    }))
+    out = buf.getvalue()
+    assert "x.py" in out and "+1" in out and "-1" in out
+    assert "\x1b[30;42m" in out  # black on green: added line
+    assert "\x1b[37;41m" in out  # white on red: removed line
+
 
 def test_duplicate_tool_call_is_blocked(tmp_path):
     """The exact same call twice → the third identical attempt is refused

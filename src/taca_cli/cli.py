@@ -50,14 +50,14 @@ SLASH_COMMANDS = {
     "/models": "list models from the server",
     "/auto": "enable auto-approval of destructive actions",
     "/ask": "require confirmation again",
-    "/continue": "resume a paused task after a declined action",
+    "/continue": "resume a paused task (declined action or used turn budget)",
     "/compact": "summarize history to reclaim context",
     "/context <8k|16k|32k>": "set the model context window",
     "/turn <n>": "set the per-task tool-turn budget (default 20)",
     "/session <name>": "save the session now (with a name → named snapshot)",
     "/resume [name|n]": "list saved sessions, or resume one into the live session",
     "/unload": "ask Ollama to free the model's RAM now",
-    "/clear": "wipe conversation history",
+    "/clear": "wipe the conversation AND the on-screen log",
     "/tools": "list tools",
     "/exit": "quit (Ctrl+D also works)",
 }
@@ -309,7 +309,7 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
         cols = 80
 
     log = {"text": "", "bias": 0}
-    state = {"thread": None, "exit": False, "last_ctrlc": 0.0, "fresh": new_session}
+    state = {"thread": None, "exit": False, "last_ctrlc": 0.0, "last_esc": 0.0, "fresh": new_session}
     app_state = {"mouse_on": True}  # mouse captured: wheel scrolls log, drag copies
 
     class LogSink:
@@ -339,6 +339,16 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
     sink_console = Console(file=sink, force_terminal=True, color_system="256", width=cols)
     agent.console = sink_console
 
+    def ui_reset():
+        """Full on-screen wipe for /clear: the log (banner + scrollback)
+        empties; the caller's 'cleared' notes land in the fresh log."""
+        log["text"] = ""
+        log["bias"] = 0
+        sel_state["hi"] = None
+        app.invalidate()
+
+    agent.ui_reset = ui_reset
+
     def is_busy() -> bool:
         thread = state["thread"]
         return agent.busy or (thread is not None and thread.is_alive())
@@ -364,7 +374,7 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
             frame = SPINNER_FRAMES[int(time.monotonic() * 10) % len(SPINNER_FRAMES)]
             out = [("class:status-busy", f"{frame} {agent.working_label()}")]
         else:
-            out = [("class:status-idle", f"⏵ idle — model {agent.model} · /help · type freely even while working")]
+            out = [("class:status-idle", f"⏵ idle — model {agent.model} · /help · Esc×2 clears · type freely even while working")]
         if sel_state.get("hi"):
             out.append(("", "\n"))
             out.append(("class:queued-item", "📋 selection copied to the system clipboard"))
@@ -545,6 +555,23 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
         else:
             log["bias"] = max(0, log["bias"] - 4)
         app.invalidate()
+
+    @kb.add("escape")
+    def _(event):
+        # Esc twice quickly resets the prompt box (clears all typed text).
+        # NOT eager: Alt+M shares the escape prefix, so the processor waits
+        # briefly for a continuation before firing a lone Esc here.
+        now = time.monotonic()
+        if now - state["last_esc"] < 1.0:  # press gap + timeoutlen(0.4); a
+            # true double-tap is two handlers ~0.4s apart — clear if the
+            # actual presses were within ~0.6s of each other
+            state["last_esc"] = 0.0
+            buf = event.current_buffer
+            if buf.document.text:
+                buf.reset()
+                app.invalidate()
+        else:
+            state["last_esc"] = now
 
     @kb.add("c-c")
     def _(event):
@@ -963,11 +990,19 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
             width = app.output.get_size().columns
         except Exception:
             width = cols
+        def _ctx_label(n):
+            if n % 1024 == 0:
+                return "%dk" % (n // 1024)
+            return str(n)
+
+        turns = agent.config.max_turns
+        extra = int(getattr(agent.config, "max_auto_continues", 0) or 0)
         buf = io.StringIO()
         Console(file=buf, force_terminal=True, color_system="256", width=max(20, width)).print(
             Panel(
                 "[bold magenta]Taca CLI[/bold magenta] [dim]" + __version__ + "[/dim]\n"
                 f"model [cyan]{agent.model}[/cyan] · approval [magenta]{agent.approval}[/magenta] · "
+                f"turns [cyan]{turns}({extra} auto)[/cyan] · ctx [cyan]{_ctx_label(agent.config.num_ctx)}[/cyan] · "
                 f"workspace [cyan]{agent.workspace}[/cyan]\n"
                 "[dim]/help for commands · type freely while working (it queues) · "
             "wheel/PgUp/PgDn scroll · drag = copy · Alt+M = native select[/dim]",
@@ -1001,6 +1036,9 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
         # it off for text selection/copy.
         mouse_support=Condition(lambda: app_state["mouse_on"]),
     )
+    # how long a lone Esc waits for a continuation (Alt+M) before firing —
+    # also bounds the Esc-Esc double-press detection below
+    app.timeoutlen = 0.4
 
     # finalize drags released over the input box / caret columns
     _input_orig_mouse = input_window.content.mouse_handler
@@ -1149,6 +1187,9 @@ def _handle_slash(agent: Agent, config: TacaConfig, line: str, console=None) -> 
                         "workspace slot; named snapshots stay until re-saved.[/green]"
                     )
     elif command == "/clear":
+        # wipe the on-screen history too (banner + scrollback); the
+        # "cleared" notes below land in the fresh log
+        getattr(agent, "ui_reset", lambda: None)()
         agent.clear()
         removed = []
         path = session_path(agent.workspace)
