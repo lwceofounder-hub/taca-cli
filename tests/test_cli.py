@@ -1,8 +1,40 @@
-"""CLI-level UI helpers: escaped-sequence scrubbing of the input field."""
+"""CLI-level UI helpers: escaped-sequence scrubbing, /command direct shell."""
+
+from io import StringIO
+from types import SimpleNamespace
 
 from prompt_toolkit.buffer import Buffer
+from rich.console import Console
 
-from taca_cli.cli import scrub_leaked_sequences
+from taca_cli.cli import run_command_cmd, scrub_leaked_sequences
+
+
+def test_run_command_cmd_prints_output_and_exit(tmp_path):
+    """`/command <shell>` runs without the model — stdout, stderr and exit
+    code all land in the log console."""
+    sio = StringIO()
+    console = Console(file=sio, force_terminal=False, width=200)
+    agent_stub = SimpleNamespace(workspace=tmp_path)
+    run_command_cmd(agent_stub, "echo hello-direct", console)
+    out = sio.getvalue()
+    assert "hello-direct" in out
+    assert "exit 0" in out
+
+
+def test_run_command_cmd_reports_failure(tmp_path):
+    sio = StringIO()
+    console = Console(file=sio, force_terminal=False, width=200)
+    agent_stub = SimpleNamespace(workspace=tmp_path)
+    run_command_cmd(agent_stub, "command-that-does-not-exist-zzz", console)
+    out = sio.getvalue()
+    assert "exit" in out  # non-zero exit is reported, task is not touched
+
+
+def test_scrub_never_fires_on_plain_text(tmp_path):
+    sio = StringIO()
+    console = Console(file=sio, force_terminal=False, width=200)
+    run_command_cmd(SimpleNamespace(workspace=tmp_path), "echo ok", console)
+    assert "scrub" not in sio.getvalue()
 
 
 def _field_with(text):

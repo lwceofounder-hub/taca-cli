@@ -54,6 +54,7 @@ SLASH_COMMANDS = {
     "/continue": "resume a paused task (declined action or used turn budget)",
     "/init": "analyze the project and write TACA.md (auto-loads each boot)",
     "/launch": "build + run the current project's app (detached, log: ~/.taca/launch/)",
+    "/command <shell>": "run a shell command directly (no model), e.g. /command java -version",
     "/compact": "summarize history to reclaim context",
     "/context <8k|16k|32k|64k>": "set the model context window",
     "/turn <n>": "set the per-task tool-turn budget (default 20)",
@@ -68,7 +69,7 @@ SLASH_COMMANDS = {
 WORKER_SLASH = {"/continue", "/compact", "/init", "/model", "/models"}
 # Slash commands that are safe to apply the instant they're typed, even while
 # a task runs or an approval is pending (they don't touch the conversation).
-INSTANT_SLASH = {"/auto", "/ask", "/help", "/tools", "/launch"}
+INSTANT_SLASH = {"/auto", "/ask", "/help", "/tools", "/launch", "/command"}
 
 
 class SlashCompleter(Completer):
@@ -344,6 +345,29 @@ def run_launch_cmd(agent: Agent, console) -> None:
     console.print(f"[dim]  stop it: kill {result['pid']}  (GUI apps open their own window)[/dim]")
 
 
+def run_command_cmd(agent: Agent, command: str, console) -> None:
+    """/command <shell>: run a shell command DIRECTLY in the workspace — no
+    model, no approval round-trip (the user typed it themselves). Uses the
+    run_shell toolchain PATH shim, so e.g. /command java -version works even
+    though PATH alone would hit the macOS stub."""
+    console.print(f"[cyan]$[/cyan] {escape(command)}")
+    try:
+        from .tools.shell import run_shell
+        result = run_shell(agent.workspace, command, timeout=300)
+    except Exception as exc:
+        console.print(f"[red]/command failed: {escape(type(exc).__name__)}: "
+                      f"{escape(truncate(str(exc), 200))}[/red]")
+        return
+    out = (result.get("stdout") or "").strip()
+    err = (result.get("stderr") or "").strip()
+    if out:
+        console.print(out, markup=False, highlight=False)
+    if err:
+        console.print(err, markup=False, highlight=False)
+    note = " · timed out" if result.get("timed_out") else ""
+    console.print(f"[dim]exit {result['exit_code']}{note}[/dim]")
+
+
 def run_task_chain(agent: Agent, config: TacaConfig, text: str, console=None) -> bool:
     """Run a task, then everything queued behind it. True => tell caller to exit.
 
@@ -541,6 +565,20 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
                     sink_console.print(f"[red]/launch internal error: "
                                        f"{escape(type(exc).__name__)}[/red]")
             thread = threading.Thread(target=_launch, daemon=True)
+            thread.start()
+            return
+        if cmd == "/command":
+            # direct shell escape — runs in a parallel thread so long builds
+            # never freeze the input; applies mid-task / mid-approval too
+            parts = user_input.split(maxsplit=1)
+            if len(parts) < 2 or not parts[1].strip():
+                sink_console.print("[yellow]Usage: /command <shell command>[/yellow]")
+                return
+            command = parts[1].strip()
+            thread = threading.Thread(
+                target=lambda: run_command_cmd(agent, command, sink_console),
+                daemon=True,
+            )
             thread.start()
             return
         if pending is not None:
