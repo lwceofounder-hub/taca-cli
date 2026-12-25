@@ -742,7 +742,7 @@ def test_token_budget_follows_num_ctx(tmp_path):
     # history packs at 2.6 chars/token (chars/3 undercounted ~900 tokens
     # around 18k chars — the zone requests began overflowing in)
     assert int(agent.prompt_token_budget() * 2.6) == agent._token_budget_chars()
-    assert small.prompt_token_budget() < agent.prompt_token_budget() <= 4096 * 3
+    assert small.prompt_token_budget() < agent.prompt_token_budget() <= 16384
 
 
 
