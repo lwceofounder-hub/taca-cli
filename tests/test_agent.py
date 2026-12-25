@@ -438,6 +438,61 @@ def test_tool_error_becomes_model_visible_result(tmp_path):
     assert "escapes the workspace" in payload["error"]
 
 
+def test_write_file_with_old_string_is_redirected_to_edit_file(tmp_path):
+    """The edit_file shape grafted onto write_file must be intercepted BEFORE
+    the approval flow with an actionable redirect (a live run 2026-12-25 died
+    with a raw TypeError there, killing a 100-line Swing build mid-task)."""
+    agent = Agent(TacaConfig(approval_mode="auto", max_turns=5),
+                  Console(), workspace=tmp_path)
+    agent.ensure_system()
+    out = agent._execute_tool_call({"function": {"name": "write_file", "arguments": json.dumps(
+        {"path": "Calc.java", "content": "x", "old_string": "y"})}})
+    payload = json.loads(out)
+    assert "error" in payload and "edit_file(path, old_string, new_string)" in payload["error"]
+    assert "write_file(path, content)" in payload["error"]
+    assert not (tmp_path / "Calc.java").exists()  # nothing was written
+
+
+def test_edit_file_with_content_is_redirected_to_write_file(tmp_path):
+    (tmp_path / "Main.java").write_text("body")
+    agent = Agent(TacaConfig(approval_mode="auto", max_turns=5),
+                  Console(), workspace=tmp_path)
+    agent.ensure_system()
+    out = agent._execute_tool_call({"function": {"name": "edit_file", "arguments": json.dumps(
+        {"path": "Main.java", "content": "new body"})}})
+    payload = json.loads(out)
+    assert "error" in payload and "write_file(path, content)" in payload["error"]
+    assert (tmp_path / "Main.java").read_text() == "body"  # untouched
+
+
+class _InstantApproval:
+    """Event stub so _request_approval resolves immediately (as a decline)."""
+
+    def set(self):
+        pass
+
+    def wait(self, timeout=None):
+        return True
+
+
+def test_bogus_kwargs_never_kill_approval_preview(tmp_path, monkeypatch):
+    """A write_file call carrying unforeseen kwargs used to raise TypeError in
+    _request_approval's diff-preview (only ToolError was caught) — before any
+    prompt or result reached the model, failing the WHOLE task. The preview is
+    cosmetic; the task must survive and pause with a denial instead."""
+    import threading as _threading
+    from taca_cli.agent import TOOLS_BY_NAME
+    agent = Agent(TacaConfig(approval_mode="ask", max_turns=5),
+                  Console(), workspace=tmp_path)
+    agent.ensure_system()
+    spec = TOOLS_BY_NAME["write_file"]
+    monkeypatch.setattr(_threading, "Event", _InstantApproval)
+    args = {"path": "new.txt", "content": "x", "mode": "overwrite"}  # unknown kwarg
+    assert agent._request_approval(spec, args) == "no"  # declined, NOT crashed
+    assert not (tmp_path / "new.txt").exists()
+
+
+
 
 def test_chat_stream_drops_inband_parser_error_alongside_tool_call(tmp_path):
     """Server parser noise ('missing … function_calls wrapper') must not enter

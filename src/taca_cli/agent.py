@@ -212,10 +212,13 @@ Guidelines:
   create files that belong to the delivered project. Scope strictly: build
   ONLY the functions, classes and files the requested project needs — no
   tangential demos, samples, extra tooling, or speculative utilities.
-- ONE PROJECT PER TASK: if the workspace already contains a project folder
-  for the ask (list_dir first), EXTEND it in place — write into its src/
-  tree, never create a second copy and never scatter loose .java/.cs files
-  at the workspace root. Two copies of the same project = failure.
+- ONE PROJECT PER TASK: if the workspace already contains a project folder \
+for the ask (list_dir first), EXTEND it in place — write into its src/ \
+tree, never create a second copy and never scatter loose .java/.cs files \
+at the workspace root. Two copies of the same project = failure. This \
+holds even when the project was left HALF-BUILT by an earlier task that \
+died: continue that folder from its current state — never re-scaffold and \
+never invent a fresh project name for a redo.
 - New projects always live in a folder named after the project. Prefer the \
 `create_project` tool when a template fits; for other stacks, create that \
 folder yourself (write paths like `my-project/...`) and never scatter project \
@@ -1309,6 +1312,28 @@ class Agent:
             return json.dumps({"error": f"Malformed tool arguments: {exc}; resend valid JSON arguments "
                                         "with a SHORTER payload (split into parts of ~40 lines)."})
 
+        # tool-shape confusion: weak models graft edit_file's old_string/
+        # new_string onto write_file (and write_file's content onto
+        # edit_file). Intercept BEFORE the approval flow: the model gets an
+        # actionable redirect in one turn, and the user never sees an
+        # approval prompt for a call that is doomed anyway.
+        _SHAPE = {"write_file": ("old_string", "new_string"), "edit_file": ("content",)}
+        intruder = _SHAPE.get(name)
+        if intruder and any(k in args for k in intruder):
+            from .debuglog import dlog as _dl
+            _dl("tool", "shape-confused %s call intercepted (%s)" % (
+                name, ",".join(k for k in intruder if k in args)))
+            if name == "write_file":
+                msg = ("write_file does not take %s — write_file replaces the ENTIRE file: "
+                       "write_file(path, content). For a targeted replacement inside an "
+                       "existing file use edit_file(path, old_string, new_string)." %
+                       " or ".join(k for k in intruder if k in args))
+            else:
+                msg = ("edit_file does not take `content` — it replaces an exact snippet: "
+                       "edit_file(path, old_string, new_string). To rewrite the ENTIRE "
+                       "file use write_file(path, content).")
+            return json.dumps({"error": msg})
+
         if spec.name == "run_shell":
             from .tools.shell import read_shortcut_note
             note = read_shortcut_note(json.loads(raw_args or "{}").get("command", ""))
@@ -1382,7 +1407,12 @@ class Agent:
         if spec.name in ("edit_file", "write_file"):
             try:
                 preview = spec.handler(self.workspace, **{**args, "apply": False}).get("diff")
-            except ToolError:
+            except Exception:
+                # ToolError (invalid path/content) AND unexpected kwargs — a
+                # preview is cosmetic and must never kill the task: a
+                # write_file(old_string=…) call used to raise TypeError here
+                # and crash the run BEFORE the model even got an error
+                # message back (live session 2026-12-25).
                 preview = None
         if preview:
             info = self._diff_block(str(preview), self._DIFF_PREVIEW)
