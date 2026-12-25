@@ -960,13 +960,24 @@ class Agent:
                     if self._empty_streak >= 2 and len(self.messages) > 8:
                         # same content in → same instant-EOS out (mid-size
                         # prompts, fresh reloads): rebuild the context as a
-                        # compact ledger FIRST — a short re-summarized history
-                        # plus the next-step request beats shrinking results
-                        # that are tiny to begin with
-                        dlog("agent", "empty streak — compacting history in place")
+                        # compact ledger IN PLACE and keep retrying with the
+                        # tiny history — pausing here burned /continue cycles
+                        # (both stalls in the 58k-char project session ended
+                        # right after a successful compaction)
+                        dlog("agent", "empty streak — compacting history in place, continuing")
                         self._clear_nudge()
                         self.compact()
-                        return "", []  # caller chain retries from the compact state
+                        self._empty_streak = 0
+                        self.messages.append({
+                            "role": "user",
+                            "content": ("History was compacted to the ledger above. Do NOT "
+                                        "re-read every file to re-orient — the ledger keeps "
+                                        "the facts. Take the very next unresolved step of the "
+                                        "task directly and issue exactly one tool call."),
+                        })
+                        self._recent_calls.clear()
+                        time.sleep(1)
+                        continue
                     if self._empty_streak >= 2:
                         # cheapest remaining mutation: drop the tool schemas
                         # (the grammar clamp is the trigger) at a short cap
@@ -1245,6 +1256,17 @@ class Agent:
                          "use a different tool or changed arguments.",
             })
         self._recent_calls.append(key)
+        # alias table: models invent tool names ("search", "list_files") —
+        # resolve them to real tools instead of a lost turn
+        ALIASES = {"search": "grep_search", "list_files": "list_dir",
+                   "list": "list_dir", "grep": "grep_search",
+                   "read": "read_file", "write": "write_file",
+                   "edit": "edit_file"}
+        if name in ALIASES and name not in TOOLS_BY_NAME:
+            dlog("tool", "alias %s -> %s" % (name, ALIASES[name]))
+            name = ALIASES[name]
+            fn["name"] = name
+            raw_args = raw_args or "{}"
         spec = TOOLS_BY_NAME.get(name)
         self.console.print(f"[bold cyan]⏺[/bold cyan] [cyan]{escape(name)}[/cyan]({escape(self._short_args(raw_args))})")
         if spec is None:

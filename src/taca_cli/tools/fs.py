@@ -20,8 +20,14 @@ def read_file(
     path: str,
     start_line: int | None = None,
     end_line: int | None = None,
+    line_start: int | None = None,
+    line_end: int | None = None,
 ) -> dict:
-    """Read a text file, optionally clamped to a line range."""
+    """Read a text file, optionally clamped to a line range. Accepts the
+    aliases line_start/line_end too (models mix up the names; every rejected
+    call is a lost turn)."""
+    start_line = start_line if start_line is not None else line_start
+    end_line = end_line if end_line is not None else line_end
     p = resolve_path(workspace, path)
     if not p.exists() or not p.is_file():
         raise ToolError(f"File not found: {path}")
