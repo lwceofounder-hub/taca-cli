@@ -153,4 +153,16 @@ Typing while a task works queues the message (`✓ queued: …`) and runs it rig
 
 While a task runs, a `⣽ working… 00:01:23` footer counts elapsed time live, and each finished task prints its total as `⏱ 00:01:23`.
 
+**Reliability during long tasks** — taca keeps the model moving instead of freezing:
+- model calls carry a 90s timeout; a wedged server trips a **non-streaming
+  fallback** (the same request returns valid tool calls without streaming)
+- a failed/paused task keeps its work and is resumable — `/continue` in the
+  session, or even after a full exit+relaunch (paused-task state is saved)
+- streamed tool calls that the server's parser truncates are recovered as
+  real calls, and code pasted as markdown with a filename is **written as
+  the file** it was meant to be
+- scaffolds are single-shot (`create_project` refuses an identical repeat)
+  and the agent never answers with interface-only skeletons: it must run a
+  real passing build (`dotnet test`, `npm test`, …) before it may say "done"
+
 **Context management:** taca verifies the context window the server ACTUALLY serves (`/api/ps` — force-reloading with the requested `num_ctx` if a resident instance was loaded smaller) and budgets from that truth. When history passes ~55% of the budget it is compacted automatically into a dense machine ledger (goal, done/next steps, file facts, user constraints) instead of a prose summary — the ledger merges forward across compaction rounds, so project knowledge accumulates. `/compact` runs it on demand; `auto_compact: false` turns it off. Every task prompt carries a senior-engineer completeness contract, and a verified passing build is required before the model may claim a task done.
