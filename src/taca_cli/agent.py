@@ -1263,7 +1263,8 @@ class Agent:
                    "read": "read_file", "write": "write_file",
                    "edit": "edit_file"}
         if name in ALIASES and name not in TOOLS_BY_NAME:
-            dlog("tool", "alias %s -> %s" % (name, ALIASES[name]))
+            from .debuglog import dlog as _dlog
+            _dlog("tool", "alias %s -> %s" % (name, ALIASES[name]))
             name = ALIASES[name]
             fn["name"] = name
             raw_args = raw_args or "{}"
