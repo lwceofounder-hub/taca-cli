@@ -399,7 +399,7 @@ class Agent:
         self._compacting_started = 0.0
         self._started_at: float | None = None
         self._queue: deque[str] = deque()
-        self.client = OpenAI(base_url=config.base_url, api_key=config.api_key, timeout=600)
+        self.client = OpenAI(base_url=config.base_url, api_key=config.api_key, timeout=90)
         self._last_activity = time.monotonic()
         self._keep_alive_watch()
 
@@ -840,8 +840,12 @@ class Agent:
             if self.cancel_requested.is_set():
                 self._clear_nudge()
                 return "", []
+            # per-request timeout: a wedged server must cost seconds, not
+            # the 600s client default ×5 attempts (the freeze at 16k chars
+            # inside an in-place compaction, run-20261225-115812.log)
             kwargs: dict = {"model": self.model, "messages": wire,
-                            "stream": not self._non_stream}
+                            "stream": not self._non_stream,
+                            "timeout": 90}
             if tools and not self._retry_without_tools:
                 kwargs["tools"] = tools
             elif self._retry_without_tools:
@@ -877,10 +881,13 @@ class Agent:
                     "function_calls" in lower or "wrapper" in lower
                     or "end of json" in lower or "json input" in lower
                     or "error parsing tool call" in lower
+                    or "repeat limit" in lower
                 ):
-                    # the engine's tool-call parser choked (wrapper OR a
-                    # truncated-json call — gpt-oss family), same class:
-                    # nudge and retry instead of killing the task.
+                    # the engine's tool-call parser choked (wrapper or a
+                    # truncated-json call — gpt-oss family), OR the model
+                    # looped into reps until the server aborted ("token
+                    # repeat limit reached"): same class — nudge so the
+                    # retry differs, instead of killing the task.
                     self._last_parse_error = msg
                     from .debuglog import dlog
                     dlog("agent", "500 tool-call parse error (attempt %d/%d)" % (attempt, MAX_RETRIES))
@@ -898,7 +905,8 @@ class Agent:
                     self.console.print("[dim]mid-stream failure — switching to non-streaming mode[/dim]")
                 lowered = str(exc).lower()
                 if ("function_calls" in lowered or "wrapper" in lowered
-                        or "end of json" in lowered or "error parsing tool call" in lowered):
+                        or "end of json" in lowered or "error parsing tool call" in lowered
+                        or "repeat limit" in lowered or "prediction aborted" in lowered):
                     # The engine's tool-call parser rejected the model's
                     # encoding; retry the identical request is useless, so
                     # change the context and carry the server's message.
@@ -1050,7 +1058,14 @@ class Agent:
         detail = str(getattr(self, "_last_parse_error", "") or "")
         detail_text = f' The server said: "{truncate(detail, 240)}"' if detail else ""
         extra = ""
-        if "write_file" in detail and ("wrapper" in detail or "encode" in detail):
+        if "repeat limit" in detail.lower() or "repeat" in detail.lower():
+            # a repetition loop wants the OPPOSITE of "emit the same again":
+            # break the loop with an explicit different-next-step instruction
+            extra = (" Your previous output was LOOPING and the server aborted it "
+                     "(repeat limit). Do NOT repeat earlier phrases or tool calls. "
+                     "Take the very next UNDONE step of the task and make exactly "
+                     "one NEW tool call for it.")
+        elif "write_file" in detail and ("wrapper" in detail or "encode" in detail):
             # long write payloads are the usual wrapper-format killer: give the
             # model a proven smaller shape instead of the same big block again
             extra = (" If the content is long, split it: write the file in parts "

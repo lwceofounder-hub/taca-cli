@@ -74,6 +74,11 @@ OpenAI-compatible API. Default model `muse-glimmer-1.5:30b-q4_K` via Ollama
   pass rate of the prompt above) — the earlier "server returning empty
   responses" report was a bad probe (native `/api/generate` silently no-ops
   `messages` payloads); `/v1/chat/completions` was healthy throughout.
+- Repetition-loop aborts (`API 500: prediction aborted, token repeat limit
+  reached`) join the nudge-and-retry family in BOTH the status-500 and
+  mid-stream paths, with a dedicated loop-breaking nudge (do NOT repeat;
+  next undone step, one new call) — a prior pause on this cost an
+  interactive session its momentum.
 - Empty-response recovery: **nudge, don't bounce**. Live evidence
   (run-20261223-214927.log): an attempt came back empty 60s AFTER a fresh
   reload — unloading/reloading costs ~60s and provably cures nothing, so the

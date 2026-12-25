@@ -87,24 +87,24 @@ class SlashCompleter(Completer):
         agent = self._agent_getter()
         if agent is None:
             return []
-        try:
-            import threading as _t
-            box = {"names": []}
-            done = _t.Event()
+        # fully non-blocking: if the cache is stale, fire a background fetch
+        # and answer with whatever we have NOW — a wedged server must never
+        # stall typing (a 2s wait per keystroke froze the input completely)
+        import threading as _t
+        if not self._models.get("fetching"):
+            self._models["fetching"] = True
             def fetch():
                 try:
-                    box["names"] = agent.list_models() or []
+                    names = agent.list_models() or []
+                    if names:
+                        self._models = {"names": names, "at": _time.monotonic(),
+                                        "fetching": False}
+                    else:
+                        self._models["fetching"] = False
                 except Exception:
-                    box["names"] = []
-                done.set()
+                    self._models["fetching"] = False
             _t.Thread(target=fetch, daemon=True).start()
-            done.wait(2.0)  # cap: a stuck server must not freeze typing
-            names = box["names"]
-            if names:
-                self._models = {"names": names, "at": now}
-            return names
-        except Exception:
-            return []
+        return self._models.get("names") or []
 
     def get_completions(self, document, complete_event):
         text = document.text_before_cursor
