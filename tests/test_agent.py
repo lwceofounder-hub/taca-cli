@@ -978,3 +978,18 @@ def test_markdown_recovery_extracts_file_and_path(tmp_path):
     # its own "View.cs" mention
     assert any(p == "CalculatorService.cs" and "ICalculatorService" in c for p, c in pairs)
     assert any(p.endswith("View.cs") for p, c in pairs)
+
+
+def test_create_project_blocked_on_second_identical_call(tmp_path):
+    """Scaffolds must never run twice: the second identical create_project is
+    refused with 'already exists' guidance (the double-create bug)."""
+    agent = build_agent(tmp_path, [])
+    import json as _json
+    def call():
+        return agent._execute_tool_call({
+            "function": {"name": "create_project",
+                         "arguments": _json.dumps({"name": "Proj", "template": "csharp"})}})
+    first = call()
+    assert "files_created" in _json.loads(first)
+    second = call()
+    assert "ALREADY ran" in second

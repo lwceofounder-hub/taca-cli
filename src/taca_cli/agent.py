@@ -203,6 +203,11 @@ Guidelines:
   call. Do NOT re-run map_project to "re-verify" or "re-orient": the ledger
   carries its facts across compactions; use targeted read_file slices and
   grep_search after the first map, and then answer.
+- Do NOT create helper/scratch scripts (.sh, .py, .ps1) in the workspace to
+  run things — run_shell handles one-liners and heredocs directly; only
+  create files that belong to the delivered project. Scope strictly: build
+  ONLY the functions, classes and files the requested project needs — no
+  tangential demos, samples, extra tooling, or speculative utilities.
 - New projects always live in a folder named after the project. Prefer the \
 `create_project` tool when a template fits; for other stacks, create that \
 folder yourself (write paths like `my-project/...`) and never scatter project \
@@ -1216,16 +1221,25 @@ class Agent:
     def _execute_tool_call(self, call: dict) -> str:
         fn = call["function"]
         name, raw_args = fn["name"], fn["arguments"]
-        # duplicate-execution guard: the exact same call more than twice
-        # almost always means the model is looping on an error it keeps
-        # re-emitting — tell it to change approach instead of running again.
+        # duplicate-execution guard: the exact same call repeated means
+        # looping. Destructive scaffolds (create_project) block on the SECOND
+        # attempt (running once is enough; a repeat just clutters or fails);
+        # other tools block on the third.
         from collections import deque
         key = (name, (raw_args or "").strip())
         self._recent_calls = getattr(self, "_recent_calls", deque(maxlen=12))
-        if list(self._recent_calls).count(key) >= 2:
+        seen = list(self._recent_calls).count(key)
+        threshold = 1 if name == "create_project" else 2
+        if seen >= threshold:
             self.console.print("[yellow]skipped a repeated tool call — nudging a different approach[/yellow]")
             from .debuglog import dlog
             dlog("tool", "duplicate blocked: %s %s" % (name, truncate(raw_args, 120)))
+            if name == "create_project":
+                return json.dumps({
+                    "error": "create_project with these exact arguments ALREADY ran — the project "
+                             "exists. Do not re-create it; use list_dir/read_file to inspect, then "
+                             "continue with the implementation files via write_file/edit_file.",
+                })
             return json.dumps({
                 "error": "This exact call already ran twice with this result. Do NOT repeat it; "
                          "use a different tool or changed arguments.",

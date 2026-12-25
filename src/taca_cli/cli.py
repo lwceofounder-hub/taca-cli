@@ -63,7 +63,7 @@ SLASH_COMMANDS = {
     "/exit": "quit (Ctrl+D also works)",
 }
 # Slash commands that may block (model calls); they run in the worker too.
-WORKER_SLASH = {"/continue", "/compact", "/init"}
+WORKER_SLASH = {"/continue", "/compact", "/init", "/model", "/models"}
 # Slash commands that are safe to apply the instant they're typed, even while
 # a task runs or an approval is pending (they don't touch the conversation).
 INSTANT_SLASH = {"/auto", "/ask", "/help", "/tools"}
@@ -1208,7 +1208,6 @@ def _handle_slash(agent: Agent, config: TacaConfig, line: str, console=None) -> 
             current = session_path(agent.workspace)
             others = [x for x in sessions if x["path"] != current]
             if argument.lower() == "" and others:
-                agent.load_session_from_path_public = getattr(agent, "load_session_from_path_public", None)
                 from .agent import load_session_from_path
                 count = load_session_from_path(agent, others[0]["path"])
                 if count > 0:

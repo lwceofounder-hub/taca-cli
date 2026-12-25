@@ -92,11 +92,13 @@ def build_tools() -> list[ToolSpec]:
         ToolSpec(
             name="write_file",
             description=(
-                "Create a new file or overwrite an existing one. IMPORTANT: keep "
-                "each call's content SMALL — at most ~60 lines per call. Compose "
-                "larger files incrementally: write the first part, then extend "
-                "with edit_file (use the file's last line as old_string). Oversized "
-                "calls get truncated by the transport and fail."
+                "Create or extend a file that BELONGS to the delivered project. "
+                "IMPORTANT: keep each call's content SMALL — at most ~60 lines per "
+                "call. Compose larger files incrementally: write the first part, "
+                "then extend with edit_file (use the file's last line as "
+                "old_string). Oversized calls get truncated by the transport and "
+                "fail. Do NOT create helper/debug/scratch scripts — run_shell "
+                "one-liners replace them."
             ),
             parameters={
                 "type": "object",
