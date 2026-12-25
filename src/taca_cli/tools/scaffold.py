@@ -2,83 +2,11 @@
 
 from __future__ import annotations
 
-import os
-import os
 import shutil
 import subprocess
 from pathlib import Path
 
 from .base import ToolError, rel_to_workspace, resolve_path
-
-import time
-
-def setup_toolchain(workspace, tool: str = "java", version: str = "17") -> dict:
-    """Install a missing toolchain deterministically: platform-aware official
-    URL, download into /tmp, extract into $HOME dir, return the binary path.
-    taca's PATH shim then exposes it to run_shell. web_search/URL-guessing by
-    the model is replaced with a direct API that always serves the right
-    build for the detected OS/arch."""
-    import platform
-    import tarfile
-    import urllib.request
-
-    tool = (tool or "java").strip().lower()
-    if tool != "java":
-        raise ToolError(f"setup_toolchain: unsupported tool {tool!r} (java today; "
-                        "for others use run_shell + the official installer).")
-    sys_name = platform.system().lower()      # darwin / linux
-    machine = platform.machine()              # arm64 / x86_64
-    adopt_os = {"darwin": "macos", "linux": "linux"}.get(sys_name)
-    adopt_arch = {"arm64": "aarch64", "aarch64": "aarch64", "x86_64": "x64"}.get(machine)
-    if not adopt_os or not adopt_arch:
-        raise ToolError(f"setup_toolchain: unsupported platform {sys_name}/{machine}")
-    # pin to a VERIFIED GitHub asset URL (the adoptium binary/latest API
-    # currently 404s, and download.java.net serves HTML to plain curl —
-    # both burned live sessions). arch from platform, not the model's guess.
-    if sys_name == "darwin" and adopt_arch == "aarch64":
-        url = ("https://github.com/adoptium/temurin17-binaries/releases/"
-               "download/jdk-17.0.13%2B11/OpenJDK17U-jdk_aarch64_mac_hotspot_17.0.13_11.tar.gz")
-    elif sys_name == "darwin":
-        url = ("https://github.com/adoptium/temurin17-binaries/releases/"
-               "download/jdk-17.0.13%2B11/OpenJDK17U-jdk_x64_mac_hotspot_17.0.13_11.tar.gz")
-    else:
-        url = ("https://github.com/adoptium/temurin17-binaries/releases/"
-               "download/jdk-17.0.13%2B11/OpenJDK17U-jdk_x64_linux_hotspot_17.0.13_11.tar.gz")
-
-    home = Path.home()
-    dest = home / ("jdk-" + version)
-    if (dest.exists() and list(dest.glob("**/javac"))
-            or list(dest.glob("**/Contents/Home/bin/javac"))):
-        bin_dir = next(iter(dest.glob("**/bin")))
-        return {"tool": "java", "already_installed": True,
-                "bin_dir": str(bin_dir), "javac": str(bin_dir / "javac")}
-
-    tgz = "/tmp/taca-jdk.tgz"
-    req = urllib.request.Request(url, headers={"User-Agent": "taca-cli/0.1"})
-    t0 = time.time()
-    with urllib.request.urlopen(req, timeout=600) as resp, open(tgz, "wb") as f:
-        f.write(resp.read())
-    dest.mkdir(parents=True, exist_ok=True)
-    with tarfile.open(tgz, "r:*") as tar:
-        tar.extractall(dest)  # noqa: S202 (fixed source, versioned dir)
-    javacs = sorted(dest.glob("**/javac"))
-    if not javacs:
-        raise ToolError("setup_toolchain: javac not found after extraction")
-    javac = javacs[0]
-    bin_dir = javac.parent
-    for exe in bin_dir.iterdir():
-        try:
-            exe.chmod(0o755)
-        except OSError:
-            pass
-    return {
-        "tool": "java",
-        "platform": f"{sys_name}/{machine}",
-        "downloaded_mb": round((time.time() - t0) and os.path.getsize(tgz) / 1_000_000, 1),
-        "bin_dir": str(bin_dir),
-        "javac": str(javac),
-        "note": "PATH shim exposes ~/jdk-*/bin automatically; verify with javac -version",
-    }
 
 TEMPLATES = ("python-cli", "fastapi", "node-ts", "rust", "java", "csharp", "csharp-lib", "csharp-xunit")
 
@@ -370,20 +298,6 @@ _STEPS = {
     "csharp-xunit": _CSHARP_XUNIT,
 }
 
-# Per-template guidance returned to the model on create_project — the Java
-# CalculatorSwing hit (2026-12-25) showed an agent improvising when javac was
-# absent: it pasted the build commands into Main.java and left the entry
-# class unimplemented. The note points it at the supported verify path.
-_TEMPLATE_NOTES: dict[str, str] = {
-    "java": (
-        "Java scaffold ready. VERIFY with scan_errors — it compiles every .java "
-        "source with javac automatically. If javac is missing, STOP and tell the "
-        "user to install a JDK; never write build/run shell commands into .java "
-        "files (commands belong in run_shell or the README). Implement the entry "
-        "class in src/ before finishing."
-    ),
-}
-
 
 def create_project(
     workspace: str | Path,
@@ -434,5 +348,4 @@ def create_project(
         "path": rel_to_workspace(workspace, target),
         "files_created": files,
         "git_initialized": git_initialized,
-        **({"note": _TEMPLATE_NOTES[template]} if template in _TEMPLATE_NOTES else {}),
     }

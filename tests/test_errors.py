@@ -3,7 +3,7 @@
 import pytest
 
 from taca_cli.tools import errors
-from taca_cli.tools.errors import parse_cargo_short, parse_go_vet, parse_javac, parse_mypy, parse_ruff, parse_tsc, scan_errors
+from taca_cli.tools.errors import parse_cargo_short, parse_go_vet, parse_mypy, parse_ruff, parse_tsc, scan_errors
 
 
 def test_parse_ruff():
@@ -94,50 +94,3 @@ def test_scan_errors_missing_root(tmp_path):
         scan_errors(tmp_path, root="does_not_exist")
 
 
-# --- Java toolchain ---------------------------------------------------------
-
-
-
-def test_parse_javac():
-    diags = parse_javac(
-        "src/Main.java:3: error: ';' expected\n"
-        "src/Main.java:7:5: warning: [rawtypes] unchecked conversion\n"
-    )
-    assert [d.tool for d in diags] == ["javac", "javac"]
-    assert diags[0].severity == "error"
-    assert diags[0].line == 3 and diags[0].col == 1
-    assert "';' expected" in diags[0].message
-    assert diags[1].severity == "warning" and diags[1].line == 7
-
-
-def test_scan_java_no_toolchain(tmp_path, monkeypatch):
-    monkeypatch.setattr(errors.shutil, "which", lambda name: None)
-    monkeypatch.delenv("JAVA_HOME", raising=False)
-    (tmp_path / "src").mkdir()
-    (tmp_path / "src" / "Main.java").write_text("public class Main {\n}\n")
-    result = scan_errors(tmp_path)
-    assert "javac" in result["tools_run"]
-    javac_diags = [d for d in result["diagnostics"] if d["tool"] == "javac"]
-    assert result["error_count"] >= 1
-    assert any("install a JDK" in d["message"] for d in javac_diags)
-
-
-def test_scan_java_missing_toolchain_but_no_java_files(tmp_path, monkeypatch):
-    monkeypatch.setattr(errors.shutil, "which", lambda name: None)
-    (tmp_path / "ok.py").write_text("x = 1\n")
-    result = scan_errors(tmp_path)
-    assert "javac" not in result["tools_run"]
-
-
-def test_scan_java_stub_javac_counts_as_missing(tmp_path, monkeypatch):
-    # macOS /usr/bin/javac stub: found by which() but exits 1 — must be
-    # treated as NO toolchain, not as a successful 0-error scan.
-    stub = tmp_path / "fake-javac-stub"
-    stub.write_text("#!/bin/sh\nexit 1\n")
-    stub.chmod(0o755)
-    monkeypatch.setattr(errors.shutil, "which", lambda name: str(stub) if name == "javac" else None)
-    monkeypatch.delenv("JAVA_HOME", raising=False)
-    (tmp_path / "src").mkdir()
-    (tmp_path / "src" / "Main.java").write_text("public class Main {\n}\n")
-    result = scan_errors(tmp_path)
-    assert any("install a JDK" in d["message"] for d in result["diagnostics"] if d["tool"] == "javac")

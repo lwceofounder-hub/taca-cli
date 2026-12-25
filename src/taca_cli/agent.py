@@ -223,9 +223,7 @@ never invent a fresh project name for a redo.
 `create_project` tool when a template fits; for other stacks, create that \
 folder yourself (write paths like `my-project/...`) and never scatter project \
 files in the workspace root.
-- After changes, verify them (run tests via run_shell, or scan_errors). \
-Java: scan_errors compiles via javac; if javac is missing, stop and tell \
-the user — never write build commands into .java files.
+- After changes, verify them (run tests via run_shell, or scan_errors).
 - Match the stack to the task — languages and extensions must match the ask:
   C#/.NET → ConsoleApp: `csharp`; Domain/Application/Infrastructure
   (class libraries): `csharp-lib`; Tests: `csharp-xunit`; or
@@ -242,9 +240,8 @@ the user — never write build commands into .java files.
   that exclusion — and record it so it survives context compaction.
 - MISSING TOOLCHAIN RULE: if the project requires a toolchain that is not
   installed (javac/java, dotnet, node, go, cargo…), do NOT stop and ask the
-  user. Fix it yourself: call the setup_toolchain tool (deterministic, correct
-  official build for this OS/arch — java today), or as fallback web_search
-  the installer page and run_shell it into a $HOME toolchain dir
+  user. Fix it yourself: use web_search for the official installer page if
+  unsure, then run_shell the download+extract into a $HOME toolchain dir
   (e.g. `curl -L <official-url> -o /tmp/jdk.tgz && mkdir -p ~/jdk-17 && tar
   -xzf /tmp/jdk.tgz -C ~/jdk-17`), verify with the version command, and
   CONTINUE the task — taca auto-exposes $HOME toolchain dirs on PATH.

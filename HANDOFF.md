@@ -266,43 +266,19 @@ which taca && taca --version                       # entry point live
 taca                                                # REPL (full-screen UI)
 ```
 
-## Java toolchain fixes (2026-12-25 — from the CalculatorSwing failure)
+## Java pieces REVERTED (2026-12-25/26, user request — "revert it all about java")
 
-User report: other stacks fine, Java Swing projects broken. What failed and
-what changed (all in `src/taca_cli/tools/` + one prompt line in `agent.py`):
+The CalculatorSwing investigation's JAVA-ONLY additions were removed from
+taca-cli; the generic fixes that came out of the same session STAY:
+- REMOVED: scan_errors javac toolchain (parse_javac/`_javac_usable`,
+  `java-build` markers, mvn runner), `setup_toolchain('java')` tool +
+  its ToolSpec/imports, the java sentence in the verify prompt line, the
+  `_TEMPLATE_NOTES` scaffold note, and their tests.
+- KEPT (generic, from those commits): the fs "shell-commands-as-code" write
+  guard + its tests, empty-code-write refusal, one-project-per-task rule,
+  fence-to-fence markdown recovery pairing, run_shell $HOME-toolchain PATH
+  shim, MISSING TOOLCHAIN RULE (web_search wording), num_ctx-32k test update.
+- The CalculatorSwing artifacts (repaired src/Main.java, README) live in the
+  java project itself and are NOT reverted. This Mac still has NO real JDK
+  (the /usr/bin/javac stub exits 1).
 
-1. **scan_errors had NO Java support** → now: markers `pom.xml`/`build.gradle(.kts)`
-   bucket as `java-build`; every `.java` file compiles via `javac -d <tmp>
-   -encoding UTF-8 -sourcepath <root>` in 100-file chunks; `parse_javac` parses
-   `path:line(:col)?: error|warning: msg [tag]`. maven projects additionally run
-   `mvn -q compile` (loose parse) when `mvn` exists.
-2. **macOS javac STUB trap**: `/usr/bin/javac` is found by `which` but only
-   prints "Unable to locate a Java Runtime" (exit 1) → scan reported a fake
-   0-error success. `_javac_usable()` gates every candidate through
-   `javac -version` (exit 0 = real). No real toolchain → ONE loud diagnostic:
-   "No Java toolchain found — install a JDK… Tell the user; do NOT write
-   build/run commands into .java files."
-3. **fs write guard** `_rejects_shell_as_code` (`tools/fs.py`): a write into a
-   code extension (.java/.py/.cs/.ts/...) whose ENTIRE content is ≤6 lines all
-   starting with a build/run token (javac/java/mvn/...) raises ToolError — this
-   is exactly how Main.java got corrupted. READMEs/scripts unaffected; real
-   source passes (tested — `java.lang.reflect…` single-line files safe).
-4. **Prompt line** (agent.py, "After changes, verify them" bullet): Java
-   verifies with scan_errors/javac; missing javac → stop and report, never
-   bake commands into source. Kept SHORT on purpose: the prompt floor
-   (`len(system_prompt)*3//8 + 600`) must stay < the 4096-derived budget or
-   `test_token_budget_follows_num_ctx` fails (that IS the guard — do not grow
-   the system prompt casually).
-5. **scaffold note**: `create_project` java result carries a `note` with the
-   verify path + JDK gate. `_TEMPLATE_NOTES` dict, other templates unchanged.
-6. **Artifact repaired**: `CalculatorSwing/src/Main.java` (was the two build
-   commands as text) — real Swing entry (keypad, display, `=`/`C`, continues
-   from shown result via ExpressionEvaluator); README paths fixed to
-   project-relative (`javac -d bin src/Main.java src/…`). NOTE: this machine
-   has NO JDK — the project cannot be compiled locally until the user installs
-   one; scan_errors now says so explicitly.
-
-Tests: `parse_javac` (errors + bracket-tag warnings), no-toolchain & stub-javac
-scan branches, scaffold note presence/absence, write-guard accept/reject
-(including .md escape). Run with `PYTHONPATH=src .venv/bin/python -m pytest`
-(127 green).

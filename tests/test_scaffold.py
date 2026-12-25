@@ -79,13 +79,3 @@ def test_git_init(tmp_path):
     assert result["git_initialized"] is True
     assert (tmp_path / "my-app" / ".git").is_dir()
 
-
-def test_java_scaffold_result_carries_verify_note(tmp_path):
-    result = scaffold.create_project(tmp_path, "my-app", "java")
-    assert "scan_errors" in result.get("note", "")
-    assert "install a JDK" in result.get("note", "")
-
-
-def test_other_templates_have_no_note(tmp_path):
-    result = scaffold.create_project(tmp_path, "my-app", "rust")
-    assert "note" not in result
