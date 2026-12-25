@@ -32,6 +32,14 @@ def test_plain_text_gets_no_slash_style():
     assert lex.lex_document(Document("hello there"))(0) == [("", "hello there")]
 
 
+def test_lexer_satisfies_buffercontrol_contract():
+    """prompt_toolkit's BufferControl calls invalidation_hash() on any lexer
+    it is given; a duck-typed lexer crashed taca at first render."""
+    from prompt_toolkit.lexers import Lexer
+    assert isinstance(SlashFirstTokenLexer(), Lexer)
+    assert SlashFirstTokenLexer().invalidation_hash() is not None
+
+
 def test_slash_style_registered_in_repl_style():
     rules = dict(REPL_STYLE.style_rules)
     assert "#ffa500" in rules.get("slash-cmd", "")

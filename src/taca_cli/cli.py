@@ -23,6 +23,7 @@ import typer
 from prompt_toolkit import PromptSession
 from prompt_toolkit.completion import Completer, Completion
 from prompt_toolkit.key_binding import KeyBindings
+from prompt_toolkit.lexers import Lexer
 from prompt_toolkit.patch_stdout import patch_stdout
 from prompt_toolkit.styles import Style as PromptStyle
 from rich.console import Console
@@ -159,8 +160,11 @@ REPL_STYLE = PromptStyle.from_dict({
 
 # Slash commands colorize in the input field: the leading "/command" token
 # paints orange, everything after the first space stays the normal white.
-class SlashFirstTokenLexer:
-    """prompt_toolkit Lexer for the input field (see REPL_STYLE.slash-cmd)."""
+class SlashFirstTokenLexer(Lexer):
+    """prompt_toolkit Lexer for the input field (see REPL_STYLE.slash-cmd).
+    Subtypes prompt_toolkit.lexer.Lexer — BufferControl calls
+    invalidation_hash() on any lexer and a plain duck-typed class crashes
+    (AttributeError at first render)."""
 
     def lex_document(self, document):
         lines = document.lines
