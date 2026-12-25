@@ -47,9 +47,27 @@ All paths are jailed to the current workspace — traversal (`../`) and symlink 
 Requires Python **3.9+** and [Ollama](https://ollama.com) (or another OpenAI-compatible server):
 
 ```bash
-ollama pull muse-glimmer-1.5:30b-q4_K
+ollama pull gpt-oss:20b
 pip install -e '.[dev]'      # or: pipx install -e .
 ```
+
+Then create the **senior-engineer "full" variant** — its baked-in system
+prompt (plus `num_ctx 32768`, `num_predict -1`, `temperature 0.2`)
+dramatically improves implementation completeness in taca tasks:
+
+```bash
+cat << 'EOF' > ~/Modelfile.gpt-oss
+FROM gpt-oss:20b
+PARAMETER num_ctx 32768
+PARAMETER num_predict -1
+PARAMETER temperature 0.2
+SYSTEM """You are a senior software engineer. Always write complete, fully implemented, runnable code for every file, class, and function requested. Never write interfaces only, skeleton code, ellipses, placeholders, or '// TODO' comments. Output the entire working implementation from start to finish."""
+EOF
+ollama create gpt-oss-full -f ~/Modelfile.gpt-oss
+```
+
+Point taca at it — in `~/.taca/config.json` set `"model":
+"gpt-oss-full:latest"`, or run `/model gpt-oss-full` inside taca.
 
 ## Usage
 
