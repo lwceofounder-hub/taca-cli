@@ -404,7 +404,10 @@ def create_project(
         raise ToolError(f"target_dir is not a directory: {target_dir or '.'}")
     target = parent / name
     if target.exists() and any(target.iterdir()):
-        raise ToolError(f"Target directory not empty: {rel_to_workspace(workspace, target)}")
+        raise ToolError(f"Target directory not empty: {rel_to_workspace(workspace, target)}. "
+                        "The project ALREADY EXISTS — do not scaffold it again. Continue it: "
+                        "read its files and write/extend the implementation with write_file/"
+                        "edit_file inside it.")
 
     files: list[str] = []
     for rel, content in _STEPS[template].items():

@@ -202,6 +202,17 @@ def write_file(
     if shell_guard:
         raise ToolError(shell_guard)
     content = _deflatten_code(p.suffix.lower(), content or "")
+    if not content.strip() and p.suffix.lower() in _BRACED_EXTS:
+        # empty write to a CODE file: the model's tool-call content was
+        # swallowed/truncated mid-stream. Refusing (instead of creating a
+        # junk empty file) makes the retry ladder salvage the real payload
+        # and keeps the task moving — an empty ExpressionEvaluator.java
+        # caused a 10-turn creation loop in the live session
+        raise ToolError(
+            "write_file refused: content is EMPTY for a code file (the tool-call "
+            "payload was likely truncated by the transport). Do NOT re-emit an "
+            "empty write. Reissue the call with a SHORTER first part of the file "
+            "(<=40 lines); if the file already exists, extend it with edit_file.")
     existed = p.is_file()
     before = ""
     if existed:

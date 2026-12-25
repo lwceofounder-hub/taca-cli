@@ -212,6 +212,10 @@ Guidelines:
   create files that belong to the delivered project. Scope strictly: build
   ONLY the functions, classes and files the requested project needs — no
   tangential demos, samples, extra tooling, or speculative utilities.
+- ONE PROJECT PER TASK: if the workspace already contains a project folder
+  for the ask (list_dir first), EXTEND it in place — write into its src/
+  tree, never create a second copy and never scatter loose .java/.cs files
+  at the workspace root. Two copies of the same project = failure.
 - New projects always live in a folder named after the project. Prefer the \
 `create_project` tool when a template fits; for other stacks, create that \
 folder yourself (write paths like `my-project/...`) and never scatter project \
@@ -1263,8 +1267,10 @@ class Agent:
             if name == "create_project":
                 return json.dumps({
                     "error": "create_project with these exact arguments ALREADY ran — the project "
-                             "exists. Do not re-create it; use list_dir/read_file to inspect, then "
-                             "continue with the implementation files via write_file/edit_file.",
+                             "exists. Do not re-create it. Also do NOT create a duplicate project "
+                             "under a different folder or the workspace root: list_dir to find the "
+                             "existing project, then continue writing the implementation into it "
+                             "via write_file/edit_file.",
                 })
             return json.dumps({
                 "error": "This exact call already ran twice with this result. Do NOT repeat it; "
