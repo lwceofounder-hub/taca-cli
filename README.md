@@ -33,11 +33,12 @@ Then follow the **Setup** section below to pull the model.
 | `read_file` | read a file (optionally a line range) |
 | `grep_search` | regex search across files, optional glob filter |
 | `list_dir` | list a directory |
+| `map_project` | compact symbol index of the workspace (signatures only) — the one call that answers "what is this project / where does X live" on big repos |
 | `write_file` | create/overwrite a file (shows a unified diff first) |
 | `edit_file` | exact-string replacement (shows a unified diff first) |
-| `create_project` | scaffold `python-cli`, `fastapi`, `node-ts`, `rust`, or `java` (+ `git init`) |
+| `create_project` | scaffold `python-cli`, `fastapi`, `node-ts`, `rust`, `java`, `csharp` (console), `csharp-lib` (class library), or `csharp-xunit` (+ `git init`) |
 | `scan_errors` | run available toolchains (`ruff`/`mypy`, `tsc --noEmit`, `cargo check`, `go vet`, Python compile) and normalize diagnostics to `file:line:col: message` |
-| `run_shell` | run a shell command with its cwd jailed to the workspace |
+| `run_shell` | run a shell command with its cwd jailed to the workspace; installed toolchains (e.g. `~/.dotnet*`) are auto-exposed, approval panels show a plain-English summary of what the command does plus the files it writes |
 | `web_search` / `fetch_url` | search (`ddgs`; or Tavily/Brave via `TAVILY_API_KEY` / `BRAVE_API_KEY`) and read a URL |
 
 All paths are jailed to the current workspace — traversal (`../`) and symlink escapes are rejected.
@@ -99,7 +100,7 @@ Configuration lives in `~/.taca/config.json`:
 
 ```json
 {
-  "model": "muse-glimmer-1.5:30b-q4_K",
+  "model": "gpt-oss-full:latest",
   "base_url": "http://localhost:11434/v1",
   "approval_mode": "ask",
   "max_turns": 20,
@@ -117,8 +118,18 @@ REPL commands:
 - `/auto` · `/ask` — toggle confirmation for destructive actions
 - `/continue` — resume a paused task (after you declined an action with `3. No`)
 - `/unload` — ask Ollama to free the model's RAM right now
-- `/compact` — summarize history to reclaim context · `/clear` — wipe it
-- `/tools` — list tools · `/exit` — quit
+- `/compact` — summarize history to reclaim context · `/clear` — wipe the
+  conversation AND the on-screen log
+- `/init` — analyze the project and write `TACA.md` (auto-loads each boot,
+  so future sessions boot already knowing the build commands and structure)
+- `/context <8k|16k|32k|64k>` — set the model context window
+- `/turn <n>` — tool-turn budget per task · `/resume [name]` — resume the
+  latest saved session (no name), a named one, or `list` to browse
+- `/tools` — list tools · `/exit` — quit (conversation + paused-task state
+  autosave, resumable with `/continue` after a relaunch)
+- Keyboard: `Esc Esc` resets the prompt box · `/model <TAB>` completes
+  server model names · drag the log to copy (Alt+M switches to native
+  selection)
 
 Approval model: in the default `ask` mode, every write, edit, scaffold, and shell command shows a preview (diff, or the command) and opens an arrow-key menu:
 
@@ -142,4 +153,4 @@ Typing while a task works queues the message (`✓ queued: …`) and runs it rig
 
 While a task runs, a `⣽ working… 00:01:23` footer counts elapsed time live, and each finished task prints its total as `⏱ 00:01:23`.
 
-**Context management (30B on 24 GB VRAM):** taca sizes the working context at ~16k tokens (`max_context_chars: 60000`; a 30B q4 model plus a 16k GQA KV cache fits in 24 GB with headroom — 32k would not). When history reaches 75% of that, compaction runs automatically during a task with a `Compacting conversation` progress bar, replacing history with a summarized handoff (`/compact` does the same on demand; `auto_compact: false` turns it off, hard trimming still applies). Note this only works if your server actually serves a ≥16k-token window: Ollama honors `OLLAMA_CONTEXT_LENGTH=16384` (or `OLLAMA_CONTEXT_LENGTH=16384 ollama serve`), llama.cpp-based servers take `-c 16384`.
+**Context management:** taca verifies the context window the server ACTUALLY serves (`/api/ps` — force-reloading with the requested `num_ctx` if a resident instance was loaded smaller) and budgets from that truth. When history passes ~55% of the budget it is compacted automatically into a dense machine ledger (goal, done/next steps, file facts, user constraints) instead of a prose summary — the ledger merges forward across compaction rounds, so project knowledge accumulates. `/compact` runs it on demand; `auto_compact: false` turns it off. Every task prompt carries a senior-engineer completeness contract, and a verified passing build is required before the model may claim a task done.
