@@ -103,6 +103,7 @@ Configuration lives in `~/.taca/config.json`:
   "model": "gpt-oss-full:latest",
   "base_url": "http://localhost:11434/v1",
   "approval_mode": "ask",
+  "num_ctx": 32768,
   "max_turns": 20,
   "max_context_chars": 60000,
   "auto_compact": true,

@@ -34,7 +34,7 @@ class TacaConfig:
     unload_on_exit: bool = True  # release the model from Ollama RAM when the CLI exits
     unload_on_idle: bool = False  # also release after every completed response
     debug_log: bool = True  # per-run diagnostic file in ~/.taca/logs/ — disable when done testing
-    num_ctx: int = 4096  # Ollama context window (tokens) — RAM vs long-task length tradeoff
+    num_ctx: int = 32768  # Ollama context window (tokens) — default 32k, verified against the server at load
     context_output_headroom_tokens: int = 640  # reserved for generation within num_ctx
     tool_result_history_chars: int = 4_000  # tool results in history get compressed to this
     compact_ledger_chars: int = 1600  # auto-compact resumes from a CTXL ledger at most this big
