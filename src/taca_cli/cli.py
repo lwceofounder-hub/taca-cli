@@ -154,7 +154,28 @@ REPL_STYLE = PromptStyle.from_dict({
     "approval-hint": "fg:ansiyellow",
     "approval-selected": "fg:#000000 bg:cyan bold",
     "approval": "fg:#e5e5e5",
+    "slash-cmd": "fg:#ffa500 bold",
 })
+
+# Slash commands colorize in the input field: the leading "/command" token
+# paints orange, everything after the first space stays the normal white.
+class SlashFirstTokenLexer:
+    """prompt_toolkit Lexer for the input field (see REPL_STYLE.slash-cmd)."""
+
+    def lex_document(self, document):
+        lines = document.lines
+
+        def get_line(lineno):
+            line = lines[lineno]
+            if not line.startswith("/"):
+                return [("", line)]
+            parts = line.split(" ", 1)
+            frags = [("class:slash-cmd", parts[0])]
+            if len(parts) > 1:
+                frags.append(("", " " + parts[1]))
+            return frags
+
+        return get_line
 
 
 # Animated speaker logo in front of echoed prompts: the marker is written into
@@ -1118,7 +1139,7 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
         ])
 
     input_window = Window(
-        content=BufferControl(buffer=input_buffer),
+        content=BufferControl(buffer=input_buffer, lexer=SlashFirstTokenLexer()),
         wrap_lines=True,
         width=D(weight=1),
         height=D(min=1),

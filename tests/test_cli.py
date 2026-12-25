@@ -1,12 +1,40 @@
-"""CLI-level UI helpers: escaped-sequence scrubbing, /command direct shell."""
+"""CLI-level UI helpers: escaped-sequence scrubbing, /command direct shell,
+slash-command input coloring."""
 
 from io import StringIO
 from types import SimpleNamespace
 
 from prompt_toolkit.buffer import Buffer
+from prompt_toolkit.document import Document
 from rich.console import Console
 
-from taca_cli.cli import run_command_cmd, scrub_leaked_sequences
+from taca_cli.cli import (
+    REPL_STYLE,
+    SlashFirstTokenLexer,
+    run_command_cmd,
+    scrub_leaked_sequences,
+)
+
+
+def test_slash_token_orange_rest_plain():
+    lex = SlashFirstTokenLexer()
+    frags = lex.lex_document(Document("/command java -version"))(0)
+    assert frags == [("class:slash-cmd", "/command"), ("", " java -version")]
+
+
+def test_slash_token_alone_orange():
+    lex = SlashFirstTokenLexer()
+    assert lex.lex_document(Document("/launch"))(0) == [("class:slash-cmd", "/launch")]
+
+
+def test_plain_text_gets_no_slash_style():
+    lex = SlashFirstTokenLexer()
+    assert lex.lex_document(Document("hello there"))(0) == [("", "hello there")]
+
+
+def test_slash_style_registered_in_repl_style():
+    rules = dict(REPL_STYLE.style_rules)
+    assert "#ffa500" in rules.get("slash-cmd", "")
 
 
 def test_run_command_cmd_prints_output_and_exit(tmp_path):
