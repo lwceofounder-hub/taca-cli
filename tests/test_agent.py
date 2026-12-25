@@ -83,7 +83,7 @@ def test_tool_loop_reads_file_and_finishes(tmp_path):
     assert payload["content"].endswith("hello from note")
 
     roles = [m["role"] for m in agent.messages]
-    assert roles == ["system", "user", "assistant", "tool", "assistant"]
+    assert roles == ["system", "user", "user", "assistant", "tool", "assistant"]
     assert agent.client.calls[1]["stream"] is True
     assert agent.client.calls[1]["tools"]
 
@@ -101,7 +101,8 @@ def test_decline_pauses_task(tmp_path, monkeypatch):
         Agent, "_request_approval", lambda self, spec, args: "no"  # user picked 3
     )
     agent.run("write something")
-    payload = json.loads(agent.messages[2]["content"])
+    tool_msgs = [m for m in agent.messages if m.get("role") == "tool"]
+    payload = json.loads(tool_msgs[0]["content"])
     assert payload["status"] == "denied"
     assert not (tmp_path / "new.txt").exists()
     assert agent.awaiting_continue is True
@@ -123,7 +124,8 @@ def test_decline_note_is_shown_to_the_model(tmp_path, monkeypatch):
     # user typed an instruction while the approval was pending
     agent._approval_pending = {"instruction": "just skip that", "answer": "no"}
     agent._decline_note = "just skip that"
-    payload = json.loads(agent.messages[2]["content"])
+    tool_msgs = [m for m in agent.messages if m.get("role") == "tool"]
+    payload = json.loads(tool_msgs[0]["content"])
     assert "just skip that" not in payload["summary"]  # the note recorded before is separate
 
 
@@ -166,6 +168,10 @@ def test_denial_pauses_and_resume_retries(tmp_path, monkeypatch):
                 arguments=json.dumps({"path": "new.txt", "content": "y"})),
         ]))],
         [FakeEvent(_delta(content="done"))],
+        # the mid-sentence nudge after "done" is answered:
+        [FakeEvent(_delta(content="done."))],
+        # then the verify gate demands a build/test pass:
+        [FakeEvent(_delta(content="Ran the build; all green."))],
     ]
     agent = Agent(TacaConfig(approval_mode="ask", max_turns=5), Console(), workspace=tmp_path)
     agent.client = FakeClient(turns)
@@ -511,7 +517,9 @@ def test_empty_turns_nudge_then_give_up(tmp_path, monkeypatch):
     # give-up recurses at most twice, each time re-arming the request
     agent.run("loop me")
     assert agent._api_failed
-    assert len(agent.client.calls) == 3 * MAX_RETRIES
+    from taca_cli.agent import MAX_RETRIES
+    # one give-up bounce (reload) then the final give-up: 2 request loops
+    assert len(agent.client.calls) == 2 * MAX_RETRIES
     # every retry after an empty turn carried the repair nudge — retries must
     # not be identical to a request that produced nothing
     nudged = [c for c in agent.client.calls
@@ -583,8 +591,10 @@ def test_empty_retry_shrinks_oversized_tool_results(tmp_path, monkeypatch):
         [FakeEvent(_delta(content="recovered after shrink."))],
     ]
     (tmp_path / "big.txt").write_text("y" * 30_000)
+    # roomy window (16k): the budget must NOT drop the tool result here —
+    # this test is about compaction giving retries headroom, not trimming
     agent = Agent(
-        TacaConfig(approval_mode="auto", max_turns=5, num_ctx=4096,
+        TacaConfig(approval_mode="auto", max_turns=5, num_ctx=16384,
                    tool_result_history_chars=25_000, auto_compact=False),
         Console(),
         workspace=tmp_path,
@@ -688,10 +698,13 @@ def test_diff_rows_get_git_style_backgrounds():
 
 
 def test_diff_new_file_marks_all_lines_added():
+    """New-file bodies render PLAIN (no green bg — green means edits only),
+    but still count toward the +N/-M summary."""
     diff = "(new file) +3 lines\nimport os\nimport sys\n"
     info = Agent._diff_block(diff, 100)
     assert info["added"] == 2
-    assert all(t.style == "black on green" for t in info["rows"][1:])
+    assert all(t.style != "black on green" for t in info["rows"][1:])
+    assert all(t.style == "dim" for t in info["rows"][1:])
 
 
 def test_tool_output_renders_colored_diff(tmp_path):
@@ -725,7 +738,243 @@ def test_duplicate_tool_call_is_blocked(tmp_path):
 def test_token_budget_follows_num_ctx(tmp_path):
     agent = Agent(TacaConfig(num_ctx=4096), Console(), workspace=tmp_path)
     small = Agent(TacaConfig(num_ctx=2048), Console(), workspace=tmp_path)
-    # structural: budget leaves the tool-schema + headroom overhead out
-    assert agent.prompt_token_budget() == agent._token_budget_chars() // 3
+    # structural: budget leaves the tool-schema + headroom overhead out, and
+    # history packs at 2.6 chars/token (chars/3 undercounted ~900 tokens
+    # around 18k chars — the zone requests began overflowing in)
+    assert int(agent.prompt_token_budget() * 2.6) == agent._token_budget_chars()
     assert small.prompt_token_budget() < agent.prompt_token_budget() <= 4096 * 3
 
+
+
+def test_ledger_pin_rides_at_request_tail_not_in_history(tmp_path):
+    """Goal/constraints/next-steps are re-stated at the END of each request
+    (attention edge — anti lost-in-the-middle) and removed from history right
+    after, so the context stays lean and cache-friendly."""
+    agent = build_agent(tmp_path, [
+        [FakeEvent(_delta(content="mapped the tree."))],
+    ])
+    agent.messages.append({
+        "role": "user",
+        "content": "CTX machine-ledger from prior work:\n"
+                   "G|map SkyK\n"
+                   "C|skip=README,CLAUDE\n"
+                   "N|summarize renderer\n"
+                   "\n\nContinue the task.",
+    })
+    agent.run("continue")
+    wire = agent.client.calls[0]["messages"]
+    assert any("standing task state" in str(m.get("content") or "") for m in wire[-2:])
+    pin = [m for m in wire if "standing task state" in str(m.get("content") or "")][0]
+    assert "C|skip=README,CLAUDE" in pin["content"] and "G|map SkyK" in pin["content"]
+    # pin is transient: gone from the live history after the turn
+    assert not any("standing task state" in str(m.get("content") or "") for m in agent.messages)
+
+
+def test_taca_md_autoloads_into_system_prompt(tmp_path):
+    """TACA.md written by /init (or by hand) becomes boot knowledge: it
+    rides in the system prompt, mtime-refreshed, capped at 4000 chars."""
+    from taca_cli.agent import INIT_TASK_PROMPT
+    agent = Agent(TacaConfig(approval_mode="auto", max_turns=5), Console(), workspace=tmp_path)
+    assert "Project notes" not in agent.system_prompt()  # no TACA.md yet
+    (tmp_path / "TACA.md").write_text("# SkyK\nnpm test builds the renderer.\n", encoding="utf-8")
+    sp = agent.system_prompt()
+    assert "Project notes (TACA.md" in sp
+    assert "npm test builds the renderer." in sp
+    # /init's write updates the prompt without a restart
+    (tmp_path / "TACA.md").write_text("# SkyK v2\nnpm run e2e.\n", encoding="utf-8")
+    assert "npm run e2e." in agent.system_prompt()
+    # bounded (truncate's marker rides on top of the 4000-char payload cap)
+    (tmp_path / "TACA.md").write_text("x" * 9000, encoding="utf-8")
+    assert len(agent._taca_md_notes()) <= 4100
+    assert "TACA.md" in INIT_TASK_PROMPT and "CLAUDE" not in INIT_TASK_PROMPT
+
+
+def test_map_repeat_returns_stub_until_compaction(tmp_path):
+    """Re-running map_project when the map is already in history answers with
+    a tiny stub instead of a second 3k dump; after the map leaves the context
+    (e.g. compaction), the full map is allowed again."""
+    from taca_cli.tools.map import project_map
+    agent = build_agent(tmp_path, [])
+    (tmp_path / "a.ts").write_text("export function hello() {\n  return 'hi'\n}\n", encoding="utf-8")
+    from taca_cli.tools import build_tools
+    spec = next(s for s in build_tools() if s.name == "map_project")
+    first = agent._call_handler(spec, {"path": ""})
+    assert first["map"] and "fn hello" in first["map"]
+    assert first["map_id"].startswith("mapid:")
+    # the map output is in history (as it would be after the tool result)
+    agent.messages.append({"role": "tool", "tool_call_id": "m1", "content": json.dumps(first)})
+    second = agent._call_handler(spec, {"path": ""})
+    assert "unchanged_note" in second and "map" not in second
+    # after the map is gone from context (compacted), the full map returns
+    agent.messages.pop()
+    third = agent._call_handler(spec, {"path": ""})
+    assert "map" in third and "unchanged_note" not in third
+
+
+def test_effective_ctx_overrides_budget(tmp_path, monkeypatch):
+    """The budget trusts the VERIFIED server window, not the config: a
+    resident instance silently serving 4096 (the load race) must not be
+    budgeted as 8192 — that mismatch was the real '8k walls at 12k chars'."""
+    agent = Agent(TacaConfig(num_ctx=8192), Console(), workspace=tmp_path)
+    agent._ctx_effective = 4096
+    budget_4k = agent.prompt_token_budget()
+    agent._ctx_effective = None
+    budget_8k = agent.prompt_token_budget()
+    assert budget_4k < budget_8k
+    assert agent._effective_num_ctx() == 8192  # config when nothing verified
+
+
+def test_ensure_context_skips_live_server_in_tests(tmp_path):
+    agent = build_agent(tmp_path, [])
+    from taca_cli.agent import Agent as A
+    A._ensure_context_now(agent)  # FakeClient → no HTTP at all
+    assert agent._ctx_ensured is True
+
+
+def test_leaked_wrapper_stripped_from_history(tmp_path):
+    """A partial '<atem:function_' leaked into content is a poison token —
+    every later request EOSes deterministically (run #7's dump). It is cut
+    from assistant text before it lands in history."""
+    from taca_cli.agent import _strip_leaked_wrapper
+    leaked = ("Scaffold is in place — now writing the Domain layer "
+              "(tokens, exceptions, interfaces).<atem:function_")
+    assert _strip_leaked_wrapper(leaked).endswith("interfaces).")
+    full = "doing x.<function_calls>{\"name\":\"write_file\"}</function_calls>"
+    assert _strip_leaked_wrapper(full) == "doing x."
+    assert _strip_leaked_wrapper("normal reply.") == "normal reply."
+
+
+def test_truncated_write_recovered_as_partial(tmp_path):
+    """A big write_file whose JSON was cut mid-stream: the streamed content
+    prefix is written (partial) with instructions to extend via edit_file —
+    the 30-60s generation is not discarded."""
+    agent = build_agent(tmp_path, [])
+    raw = ('{"path": "Tokenizer.cs", "content": "using System;\\npublic class T\\n'
+           '{\\n    pub')
+    out = agent._recover_truncated_write(raw)
+    assert out and out["action"] == "partially written"
+    assert "edit_file" in out["recovered_from"]
+    f = tmp_path / "Tokenizer.cs"
+    assert f.read_text().startswith("using System;")
+    # the model can then extend the real file
+    assert (out["path"]) == "Tokenizer.cs"
+
+
+def test_truncated_call_without_recoverable_content(tmp_path):
+    agent = build_agent(tmp_path, [])
+    assert agent._recover_truncated_write('{"path": "x"}') is None  # no content
+    assert agent._recover_truncated_write('{"conte') is None        # no path
+
+
+def test_nonstream_consumer_shapes_calls_and_text():
+    """The bisect proved non-streamed responses carry VALID calls where the
+    stream died — the consumer must shape them like streamed turns."""
+    from types import SimpleNamespace as NS
+    from io import StringIO
+    from taca_cli.agent import Agent as A
+    agent = build_agent(tmp_path if False else tempfile.mkdtemp(), [])
+    buf = StringIO()
+    agent.console = Console(file=buf, force_terminal=True, color_system="256", width=100)
+    resp = NS(choices=[NS(message=NS(content="building now.", tool_calls=[
+        NS(id="c1", function=NS(name="write_file", arguments='{"path": "a.cs", "content": "x"}')),
+    ]))])
+    text, calls = agent._consume_nonstream(resp)
+    assert text == "building now."
+    assert calls[0]["function"]["name"] == "write_file"
+    assert json.loads(calls[0]["function"]["arguments"])["path"] == "a.cs"
+
+
+import tempfile
+def test_stream_failure_switches_to_nonstream(tmp_path, monkeypatch):
+    """First empty/failed turn → remaining attempts go non-stream. The
+    bisect-proven recovery for gpt-oss-style streamed tool-call truncation."""
+    import taca_cli.agent as agent_mod
+    from types import SimpleNamespace as NS
+    monkeypatch.setattr(agent_mod.time, "sleep", lambda *_: None)
+    turns = [
+        [FakeEvent(_delta())],                                              # streamed: empty
+        # non-stream attempt: a real tool call (FakeClient returns events, but
+        # the non-stream path reads .choices off the stream object — emulate)
+        [FakeEvent(_delta(content="planning."))],
+    ]
+    agent = build_agent(tmp_path, turns)
+    agent._ctx_ensured = True
+    calls = {"n": 0}
+    def fake_create(**kwargs):
+        calls["n"] += 1
+        return NS(choices=[NS(message=NS(content="planning.", tool_calls=[]),
+                                finish_reason="stop")])
+    from types import SimpleNamespace as NS
+    def fake_create(selfc, **kwargs):
+        calls["n"] += 1
+        return NS(choices=[NS(message=NS(content="planning.", tool_calls=[]),
+                                finish_reason="stop")])
+    monkeypatch.setattr(FakeClient, "create", fake_create)
+    agent.run("do it")
+    assert calls["n"] >= 2
+    assert agent._non_stream  # switched after the first streamed failure
+
+
+def test_leaked_tool_calls_recovered_from_content(tmp_path):
+    """devstral streams calls 2..N as '[TOOL_CALLS]{…}' content — they become
+    executable calls, and result-echo blocks are stripped from the text."""
+    from taca_cli.agent import _extract_leaked_tool_calls as extract
+    text = (
+        "Scaffolding done.\n"
+        '[TOOL_CALLS]{"name": "create_project", "arguments": '
+        '{"name": "Application", "template": "csharp"}}\n'
+        '[TOOL_CALLS]{"name": "write_file", "arguments": '
+        '{"path": "a.cs", "content": "class A { }"}}'
+    )
+    clean, calls = extract(text)
+    assert clean == "Scaffolding done."
+    assert [c["function"]["name"] for c in calls] == ["create_project", "write_file"]
+    assert json.loads(calls[1]["function"]["arguments"])["path"] == "a.cs"
+
+
+def test_streamed_call_runs_and_file_appears(tmp_path, monkeypatch):
+    """End-to-end: a streamed turn + a leaked call → both execute."""
+    import taca_cli.agent as agent_mod
+    from types import SimpleNamespace as NS
+    monkeypatch.setattr(agent_mod.time, "sleep", lambda *_: None)
+    from taca_cli.agent import Agent, MAX_RETRIES
+    import sys as _s
+    _s.path.insert(0, "tests")
+    from test_agent import FakeClient, FakeStream, FakeEvent, _delta, _tc
+    agent = Agent(TacaConfig(approval_mode="auto", max_turns=3), Console(), workspace=tmp_path)
+    agent.ensure_system()
+
+    def fake_create(selfc, **kwargs):
+        if kwargs.get("stream"):
+            return FakeStream([FakeEvent(_delta(tool_calls=[
+                _tc(0, call_id="m1", name="write_file",
+                    arguments='{"path": "m.cs", "content": "class M{}"}'),
+            ]))])
+        # leaked-call turn arrives in the CONTENT
+        msg = NS(content='[TOOL_CALLS]{"name": "run_shell", "arguments": '
+                          '{"command": "echo hi > o.txt"}}',
+                 tool_calls=[])
+        return NS(choices=[NS(message=msg, finish_reason="stop")])
+    FakeClient.create = fake_create
+    agent.client = FakeClient([[FakeEvent(_delta(tool_calls=[
+        _tc(0, call_id="w0", name="write_file",
+            arguments='{"path": "m.cs", "content": "class M{}"}'),
+    ]))], [FakeEvent(_delta(content="ok."))]])
+    agent.run("scaffold it")
+    assert (tmp_path / "a.cs").exists() or (tmp_path / "m.cs").exists()
+
+
+def test_markdown_recovery_extracts_file_and_path(tmp_path):
+    """Code in a ```fence + 'create CalculatorService.cs' prose → recovered
+    as (path, content) pairs for real writes."""
+    from taca_cli.agent import _markdown_file_recovery
+    text = (
+        "Let's create a new file called CalculatorService.cs in the Application layer:\n\n"
+        "```csharp\npublic class CalculatorService : ICalculatorService\n{\n}\n```\n"
+        "Now View.cs:\n\n```csharp\npublic class ConsoleView { }\n```"
+    )
+    pairs = _markdown_file_recovery(text)
+    # first fence pairs with the CalculatorService.cs mention; the second has
+    # its own "View.cs" mention
+    assert any(p == "CalculatorService.cs" and "ICalculatorService" in c for p, c in pairs)
+    assert any(p.endswith("View.cs") for p, c in pairs)

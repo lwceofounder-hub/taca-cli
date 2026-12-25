@@ -93,6 +93,35 @@ OpenAI-compatible API. Default model `muse-glimmer-1.5:30b-q4_K` via Ollama
   chars, head+tail kept, middle dropped; repair attempt shrinks to 0.6×);
   empty retries ≥2 also run `_compress_tool_results()` so nudged retries
   shrink instead of grow; perf log now estimates tokens @2.6/tok.
+- **Mid-size instant-EOS wall (run-20261224-112554.log)**: a 12.4k-char
+  (~5k real tokens, well under the window) request returned empty across
+  fresh reloads — content-induced EOS, not overflow. Mixed with streams that
+  die mid-generation (~60s) and get discarded. Fixes: `_consume_stream`
+  salvages partial replies when a live stream dies (the partial text becomes
+  the turn, continuation nudges take over — 30-60s of work is no longer
+  thrown away); empty retries mutate the request progressively (tool
+  **Partial-stream salvage also keeps streamed TOOL CALLS**: run #2's log
+  showed 60s attempts where the model streamed only a write_file call's XML
+  and the stream cut — the salvage guard (text<20 chars → raise) threw the
+  call away and re-asked, forever. Now fragments are returned too; a broken
+  wrapper trips the downstream nudge, a valid one executes.
+  results compressed to cap/2, /4, min 600 chars per streak step — same
+  content in → same EOS out, different content can unstick it); give-up
+  bounce capped at ONE (a reload doesn't cure content-induced EOS).
+- **Context-window trust** (the real reason "8k walls" appeared at ~4k-token
+  prompts): the resize only applies at LOAD time — a resident instance that
+  won the load race silently keeps the server default (4096) while taca
+  budgets for 8192 (`/api/show` says the GGUF supports 1M). Now taca reads
+  the truth from `/api/ps` after the ensure; on a mismatch it unloads and
+  cold-reloads with num_ctx until `/api/ps` confirms (6 tries), and all
+  budget math (`prompt_token_budget`, transcript cap) uses the VERIFIED
+  window (`_effective_num_ctx`), not the config. Tests never hit the live
+  server (FakeClient short-circuits `_ensure_context_now`).
+- **Budget ratio corrected to 2.6 chars/token** (was 3): at ×3, an
+  18.5k-char history budgeted as 6.2k tokens but really packs ~7.1k + ~1.5k
+  tool schemas + 640 headroom ≈ 8.9k > 8192 — the 12-18k zone where replies
+   kept dying. Compaction now triggers earlier and everything fits. Empty
+  retries skeletonize tool results to 280-char heads at streak ≥4.
 - **Compaction wire-request fix** (run-20261224-091835.log): the first
   transcript cap never actually applied — the compactor's wire request was
   built from the FULL live history plus the ledger prompt (19941+1022 =
@@ -110,10 +139,52 @@ OpenAI-compatible API. Default model `muse-glimmer-1.5:30b-q4_K` via Ollama
   compaction receives the PRIOR ledger (`_prior_ledger`/`_ledger_request`)
   with instructions to carry A|/K| records forward — project knowledge
   accumulates across compaction rounds instead of being rediscovered.
+- **Completeness contract line**: every task request is followed by a fixed
+  user-message contract ("You are a senior software engineer. Always write
+  complete, fully implemented, runnable code… never truncate… never leave
+  functions unimplemented") — per user requirement, added after every prompt
+  the agent runs. Verify-gate upgrades: only a real `run_shell` build with
+  exit 0 satisfies verification (scan_errors does NOT count); the plan guard
+  catches prose plans with/without code fences ("I'll…", "Next step…");
+  devstral's tool support was verified via direct API probe.
+- **/init → TACA.md** (taca's CLAUDE.md): `/init` runs a full agent task
+  (`INIT_TASK_PROMPT`: map_project → manifests → entry files → write_file
+  TACA.md with Build & test / Architecture / Conventions & gotchas, ≤120
+  lines). The workspace TACA.md auto-loads into the system prompt at boot
+  (`_taca_md_notes`, mtime-tracked so /init's write applies without a
+  restart; capped ~4k chars) — future sessions boot knowing the project.
+- Map-churn fix: the ledger prompt now distills any map_project output into
+  A|repo| records (≤15) so compaction never throws the map away; the system
+  prompt says run map_project ONCE per task, never to re-orient. Plus a
+  tool-level guard (`_map_handler`): re-running map_project with the same
+  map STILL in the live history returns a ~100-char stub
+  (`unchanged_note`, matched by a hash fingerprint that survives JSON
+  escaping); after a compaction drops the map, the full map runs again.
 - **Resilience**: retries (connection/stream/empty/in-band Glimmer parse errors,
   with a context-nudge so retries aren't identical); watchdog
   (`taca_cli/watchdog.py`) + SIGTERM/SIGHUP handlers unload the model even on
   `kill -9`; unload-on-exit default.
+- **User-constraint persistence + read-shortcut guard**: ledgers carry `C|`
+  constraint records (e.g. `C|skip=README,CLAUDE`) and the system prompt says
+  never to open excluded files and to explore with map_project/grep/read_file
+  — plus a hard guard: `run_shell` commands built purely of file readers or
+  ≥2 read-only recon programs (`read_shortcut_note` in tools/shell.py) are
+  refused with a redirect to the code tools; real work runs normally.
+- **Budget floor**: `prompt_token_budget` never drops below system-prompt
+  tokens + 600 — below that, `_enforce_budget` re-compacts a
+  system+ledger history every turn and the loop churns into compact/fallback
+  storms (found via a tiny-num_ctx test).
+- **Speed + accuracy at bigger windows**: the model stays hot between
+  responses (`unload_on_idle` off, keep_alive 30 min — the per-ask
+  reload was the dominant latency, and the reload window is where empty
+  turns came from); retry sleeps halved (nudged retries are non-identical);
+  context length itself doesn't slow generation (only prefill scales, and
+  prefix caching makes per-turn prefill a small delta). Accuracy at long
+  contexts: the Glimmer GGUF trains at 4096 → 8k is mild extrapolation,
+  more is worse ("lost in the middle") — so state is pinned to the
+  attention edge: `_ledger_pin` re-states goal + C-constraints + next
+  steps at the END of each request (transient, removed after; ~150
+  chars, cache-friendly).
 - Context management: `_trim` (hard cap) + `_repair_tool_pairs` (no orphan tool
   results after trimming).
 - Tools: read/grep/list/**map_project**/write/edit (jailed paths), scaffold
@@ -128,7 +199,11 @@ OpenAI-compatible API. Default model `muse-glimmer-1.5:30b-q4_K` via Ollama
   as dim JSON.
 - **Diff display** (Claude-CLI style): write/edit results and approval
   previews render colored diffs — added lines `black on green`, removed
-  `white on red`, headers/context dim — via `Agent._diff_block` (handles
+  `white on red`, headers/context dim — **new-file bodies render plain** (no
+  green bg; green means edits only, per user preference; counts still +N) and
+  the tool-parse nudge gains a dedicated case for **truncated tool-call JSON**
+  ("unexpected end of JSON input", gpt-oss family) → instructs a SHORTER
+  split payload instead of a re-echo — via `Agent._diff_block` (handles
   unified diffs and new-file bodies; counts in the tool line / preview panel
   title; output caps at `_DIFF_SHOWN`=60 rows, preview 150). Verified by unit
   tests on the ANSI codes; prompt_toolkit's ANSI parser honors `bg:` so the

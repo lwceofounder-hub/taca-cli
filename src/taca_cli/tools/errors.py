@@ -8,6 +8,7 @@ for Python, tsc for TypeScript, cargo for Rust, go vet for Go).
 from __future__ import annotations
 
 import ast
+import os
 import re
 import shutil
 import subprocess
@@ -169,13 +170,25 @@ def _diag(m: re.Match, tool: str, severity: str) -> Diagnostic:
 # --- runners ----------------------------------------------------------------
 
 
-def _run(cmd: list[str], cwd: Path) -> str:
+def _run(cmd: list[str], cwd: Path, env: dict | None = None) -> str:
     try:
         proc = subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True,
-                              errors="replace", timeout=TOOL_TIMEOUT)
+                              errors="replace", timeout=TOOL_TIMEOUT, env=env)
         return (proc.stdout or "") + "\n" + (proc.stderr or "")
     except (OSError, subprocess.TimeoutExpired, subprocess.SubprocessError) as exc:
         return f"{type(exc).__name__}: {exc}"
+
+
+def parse_generic_lines(output: str, tool: str) -> list:
+    """Loose parser for build-tool output: flag 'error'-marked lines as
+    diagnostics so a failing build shows up in scan_errors results."""
+    out: list = []
+    for ln in output.splitlines():
+        low = ln.lower()
+        if ("error" in low or "failed" in low) and len(ln.strip()) > 12:
+            out.append({"file": "", "line": 0, "severity": "error",
+                        "message": ln.strip()[:300], "tool": tool})
+    return out[:200]
 
 
 def _chunked_text_paths(paths: list[Path]) -> list[list[str]]:
@@ -202,6 +215,10 @@ def _find_marker_roots(root: Path) -> dict[str, list[Path]]:
                     bucket = "rust"
                 elif child.name == "go.mod":
                     bucket = "go"
+                elif child.name.endswith(".csproj") or child.name.endswith(".sln"):
+                    bucket = "dotnet"
+                elif child.name == "package.json":
+                    bucket = "node"
                 if bucket:
                     markers.setdefault(bucket, []).append(current)
     return markers
@@ -254,6 +271,25 @@ def scan_errors(
         for marker_dir in cargo_dirs[:MARKER_LIMIT]:
             diagnostics += parse_cargo_short(_run(["cargo", "check", "--message-format", "short"], marker_dir))
         tools_run.append("cargo")
+
+    # C#/.NET: dotnet build per solution/project dir
+    if (dotnet_dirs := markers.get("dotnet")) and (shutil.which("dotnet") or os.path.isdir(os.path.expanduser("~/.dotnet"))):
+        env = dict(os.environ)
+        extra = os.path.expanduser("~/.dotnet")
+        env["PATH"] = extra + os.pathsep + env.get("PATH", "")
+        for marker_dir in dotnet_dirs[:MARKER_LIMIT]:
+            for marker_file in sorted(marker_dir.glob("*.csproj")):
+                diagnostics += parse_dotnet_build(_run(
+                    ["dotnet", "build", str(marker_file)], marker_dir, env=env))
+            tools_run.append("dotnet")
+
+    # Node: package.json scripts (build/test) if npm is present
+    if (node_dirs := markers.get("node")) and shutil.which("npm"):
+        for marker_dir in node_dirs[:MARKER_LIMIT]:
+            out = _run(["npm", "run", "build", "--silent"], marker_dir)
+            if "error" in out.lower():
+                diagnostics += parse_generic_lines(out, "npm-build")
+            tools_run.append("npm-build")
 
     # Go
     if (go_dirs := markers.get("go")) and shutil.which("go"):

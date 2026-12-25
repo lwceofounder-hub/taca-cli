@@ -163,7 +163,8 @@ def test_resume_replaces_queue_and_model(tmp_path, monkeypatch):
     load_session_from_path(fresh, named_session_path("withqueue"))
     # queued input is session-local: a resumed snapshot never resurrects it
     assert fresh.pop_queued() is None
-    assert fresh.model == "some-other-model"
+    # the saved model is a record — the configured default wins at boot
+    assert fresh.model == fresh.config.model
 
 
 def test_clear_deletes_session_files(tmp_path, monkeypatch):

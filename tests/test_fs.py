@@ -127,3 +127,19 @@ class TestListDir:
         fs.write_file(tmp_path, "top.txt", "x")
         result = fs.list_dir(tmp_path)
         assert result["entries"] == ["sub/", "top.txt"]
+
+
+from taca_cli.tools.fs import edit_file
+
+
+def test_edit_rescue_escaped_newline(tmp_path):
+    f = tmp_path / "prog.cs"
+    f.write_text("int A;\nint B;\nint C;\n", encoding="utf-8")
+    result = edit_file(
+        tmp_path, "prog.cs",
+        old_string="int B;\\nint C;",
+        new_string="int B2;//\nint C;",
+    )
+    assert result["occurrences"] == 1
+    text = f.read_text(encoding="utf-8")
+    assert "int B2;//\nint C;\n" in text

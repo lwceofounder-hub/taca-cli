@@ -51,29 +51,74 @@ SLASH_COMMANDS = {
     "/auto": "enable auto-approval of destructive actions",
     "/ask": "require confirmation again",
     "/continue": "resume a paused task (declined action or used turn budget)",
+    "/init": "analyze the project and write TACA.md (auto-loads each boot)",
     "/compact": "summarize history to reclaim context",
-    "/context <8k|16k|32k>": "set the model context window",
+    "/context <8k|16k|32k|64k>": "set the model context window",
     "/turn <n>": "set the per-task tool-turn budget (default 20)",
     "/session <name>": "save the session now (with a name → named snapshot)",
-    "/resume [name|n]": "list saved sessions, or resume one into the live session",
+    "/resume [name]": "resume the latest session (no name), a named one, or `list`",
     "/unload": "ask Ollama to free the model's RAM now",
     "/clear": "wipe the conversation AND the on-screen log",
     "/tools": "list tools",
     "/exit": "quit (Ctrl+D also works)",
 }
 # Slash commands that may block (model calls); they run in the worker too.
-WORKER_SLASH = {"/continue", "/compact"}
+WORKER_SLASH = {"/continue", "/compact", "/init"}
 # Slash commands that are safe to apply the instant they're typed, even while
 # a task runs or an approval is pending (they don't touch the conversation).
 INSTANT_SLASH = {"/auto", "/ask", "/help", "/tools"}
 
 
 class SlashCompleter(Completer):
-    """Claude-Code-style popup: typing a slash prefix lists matching commands."""
+    """Claude-Code-style popup: typing a slash prefix lists matching commands.
+    After "/model " it completes (and shows) the server's available model
+    names — fetched from Ollama with a short TTL cache so tab presses stay
+    instant; the fetch itself is threaded and non-blocking."""
+
+    def __init__(self, agent_getter=None):
+        self._agent_getter = agent_getter or (lambda: None)
+        self._models = {"names": None, "at": 0.0}
+
+    def _list_models(self):
+        import time as _time
+        now = _time.monotonic()
+        if self._models["names"] is not None and now - self._models["at"] < 20:
+            return self._models["names"]
+        agent = self._agent_getter()
+        if agent is None:
+            return []
+        try:
+            import threading as _t
+            box = {"names": []}
+            done = _t.Event()
+            def fetch():
+                try:
+                    box["names"] = agent.list_models() or []
+                except Exception:
+                    box["names"] = []
+                done.set()
+            _t.Thread(target=fetch, daemon=True).start()
+            done.wait(2.0)  # cap: a stuck server must not freeze typing
+            names = box["names"]
+            if names:
+                self._models = {"names": names, "at": now}
+            return names
+        except Exception:
+            return []
 
     def get_completions(self, document, complete_event):
         text = document.text_before_cursor
         if not text.startswith("/"):
+            return
+        # argument completion: /model <TAB> lists the server's models
+        import re as _re
+        arg_m = _re.match(r"(/models?)(\s+)(\S*)$", text)
+        if arg_m:
+            prefix = arg_m.group(3)
+            names = self._list_models()
+            for n in names:
+                if n.startswith(prefix) or prefix.lower() in n.lower():
+                    yield Completion(n, start_position=-len(prefix), display=n)
             return
         for cmd, desc in SLASH_COMMANDS.items():
             if cmd.split()[0].startswith(text):
@@ -336,7 +381,11 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
             return True
 
     sink = LogSink()
-    sink_console = Console(file=sink, force_terminal=True, color_system="256", width=cols)
+    # soft_wrap: rich emits no hard line-wraps, so the log re-wraps live at
+    # the CURRENT terminal width — maximizing reflows the history to full
+    # width (prompt_toolkit wrap_lines=True does the wrapping per render)
+    sink_console = Console(file=sink, force_terminal=True, color_system="256",
+                           width=cols, soft_wrap=True)
     agent.console = sink_console
 
     def ui_reset():
@@ -392,7 +441,7 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
     # NOTE: on_accept is referenced by name; it's defined right after and
     # resolved when the accept handler first fires.
     input_buffer = Buffer(
-        completer=SlashCompleter(),
+        completer=SlashCompleter(agent_getter=lambda: agent),
         complete_while_typing=True,
         multiline=False,
         accept_handler=lambda buffer: on_accept(buffer),
@@ -1107,18 +1156,18 @@ def _handle_slash(agent: Agent, config: TacaConfig, line: str, console=None) -> 
         return False
     if command == "/context":
         parse = (argument.strip().lower() or "")
-        sizes = {"4k": 4096, "8k": 8192, "16k": 16384, "32k": 32768}
+        sizes = {"4k": 4096, "8k": 8192, "16k": 16384, "32k": 32768, "64k": 65536}
         if parse in sizes:
             agent.set_context(sizes[parse])
             config.save()
             console.print(f"[dim]saved to {config_path()} [/dim]" if False else "[dim]saved to ~/.taca/config.json[/dim]")
         elif not parse:
-            console.print(f"[cyan]current context: {config.num_ctx} tokens[/cyan] — choose with /context 4k|8k|16k|32k")
+            console.print(f"[cyan]current context: {config.num_ctx} tokens[/cyan] — choose with /context 4k|8k|16k|32k|64k")
         elif parse.isdigit():
             agent.set_context(int(parse))
             config.save()
         else:
-            console.print(f"[red]Unknown size '{escape(parse)}'[/red] — use /context 4k|8k|16k|32k")
+            console.print(f"[red]Unknown size '{escape(parse)}'[/red] — use /context 4k|8k|16k|32k|64k")
         return False
     if command in ("/exit", "/quit"):
         console.print("[dim]bye.[/dim]")
@@ -1129,6 +1178,13 @@ def _handle_slash(agent: Agent, config: TacaConfig, line: str, console=None) -> 
             agent.compact()
         else:
             agent.compact()
+        _idle_unload(agent, config)
+    elif command == "/init":
+        from .agent import INIT_TASK_PROMPT
+        console.print("[dim]Analyzing the codebase → TACA.md (build commands, "
+                      "architecture, conventions). This is a full agent task; "
+                      "approve the write when asked.[/dim]")
+        agent.run(INIT_TASK_PROMPT)
         _idle_unload(agent, config)
     elif command == "/session":
         if argument:
@@ -1146,12 +1202,25 @@ def _handle_slash(agent: Agent, config: TacaConfig, line: str, console=None) -> 
         if agent.busy or agent._approval_pending is not None:
             console.print("[yellow]Finish or cancel the current task before resuming another session.[/yellow]")
         elif not argument:
+            # no argument: resume the LATEST saved session that is not this
+            # workspace's own autosave slot; `list` keeps the listing view
             sessions = list_sessions()
-            if not sessions:
-                console.print("[yellow]No saved sessions yet — /session <name> creates one.[/yellow]")
+            current = session_path(agent.workspace)
+            others = [x for x in sessions if x["path"] != current]
+            if argument.lower() == "" and others:
+                agent.load_session_from_path_public = getattr(agent, "load_session_from_path_public", None)
+                from .agent import load_session_from_path
+                count = load_session_from_path(agent, others[0]["path"])
+                if count > 0:
+                    console.print(f"[green]Resumed latest session '{_Path(others[0]['path']).stem}' — "
+                                  f"{count} messages. (/resume list to browse)[/green]")
+                else:
+                    console.print("[red]Could not load the latest session.[/red]")
+            elif not sessions or not others:
+                console.print("[yellow]No other saved sessions — /session <name> creates one. "
+                              "(this workspace autosaves itself on exit)[/yellow]")
             else:
                 console.print("[cyan]Saved sessions:[/cyan]")
-                current = session_path(agent.workspace)
                 for i, sess in enumerate(sessions, 1):
                     label = sess["name"] or sess["workspace"]
                     marker = " ←live" if _Path(sess["path"]) == current else ""

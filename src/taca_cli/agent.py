@@ -47,6 +47,144 @@ def _looks_like_server_error(text: str) -> bool:
     return t.startswith("apierror") or t.startswith("error:") or "function_calls wrapper" in t
 
 
+def _looks_like_build_cmd(command: str) -> bool:
+    """True for commands that build/test/verify code (the only commands that
+    satisfy the verify gate). mkdir/echo/ls do not count."""
+    c = (command or "").lower()
+    if not c.strip():
+        return False
+    words = c.replace("|", " && ").replace(";", " && ").split()
+    build_verbs = ("build", "test", "compile", "make", "check", "restore",
+                   "package", "publish")
+    return any(w in build_verbs for w in words)
+
+
+def _extract_leaked_tool_calls(text: str) -> tuple[str, list[dict]]:
+    """devstral streams MULTI-tool-call turns as raw '[TOOL_CALLS]{…}' content
+    after the first (the server intercepts only call #1). Parse every complete
+    balanced JSON object after a marker; those shaped as {name, arguments}
+    become real tool calls, others (result echoes) are stripped from display.
+    Incomplete trailing markers are cut — they would poison later requests."""
+    calls: list[dict] = []
+    if "[TOOL_CALLS]" not in text:
+        return text, calls
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        j = text.find("[TOOL_CALLS]", i)
+        if j == -1:
+            out.append(text[i:])
+            break
+        out.append(text[i:j])
+        k = text.find("{", j)
+        if k == -1:
+            i = n
+            break
+        depth = 0
+        instr = False
+        esc = False
+        end = -1
+        for idx in range(k, n):
+            ch = text[idx]
+            if instr:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    instr = False
+            else:
+                if ch == '"':
+                    instr = True
+                elif ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        end = idx
+                        break
+        if end == -1:
+            i = n  # incomplete tail: drop it
+            break
+        blob = text[k:end + 1]
+        i = end + 1
+        try:
+            obj = json.loads(blob)
+        except ValueError:
+            continue
+        if isinstance(obj, dict) and obj.get("name"):
+            calls.append({
+                "id": "leaked_%d" % (len(calls) + 1),
+                "type": "function",
+                "function": {
+                    "name": str(obj["name"]),
+                    "arguments": json.dumps(obj.get("arguments") or (obj.get("parameters") or {})),
+                },
+            })
+    return ("".join(out) or "").rstrip(), calls
+
+
+_CODE_EXTS = (".cs", ".csproj", ".sln", ".py", ".ts", ".tsx", ".js", ".mjs",
+              ".go", ".rs", ".java", ".kt", ".md", ".json", ".xml", ".toml",
+              ".yaml", ".yml", ".sh", ".html", ".css", ".proto")
+
+
+def _markdown_file_recovery(text: str) -> list[tuple[str, str]]:
+    """Extract (path, content) pairs from a prose reply that contains fenced
+    code blocks plus a filepath mention ("Let's create CalculatorService.cs").
+    The model writes code in markdown instead of using tools; this recovers
+    the work instead of bouncing it back and forth."""
+    path_re = re.compile(
+        r"[A-Za-z0-9_./\\-]+\.(?:" +
+        "|".join(re.escape(ext.lstrip(".")) for ext in _CODE_EXTS) + r")\b")
+    pairs: list[tuple[str, str]] = []
+    used_spans: list[tuple[int, int]] = []
+    fences = list(re.finditer(r"```[A-Za-z0-9+#.]*\s*\n(.*?)```", text, re.S))
+    for f in fences:
+        body = f.group(1)
+        if "TODO" in body and len(body) < 160:
+            continue  # stub blocks are not work
+        # find a filepath mention BEFORE this fence, closest first
+        look_from = max(0, f.start() - 400)
+        window = text[look_from:f.start()]
+        mentions = [(m.start(), m.group(0)) for m in path_re.finditer(window)]
+        if not mentions:
+            # also try the fence's own info string and first line
+            first = body.splitlines()[0] if body.splitlines() else ""
+            m2 = path_re.search(first)
+            if not m2:
+                continue
+            rel = m2.group(0)
+        else:
+            rel = mentions[-1][1]
+        rel = rel.replace("\\", "/").lstrip("./")
+        pairs.append((rel, body.rstrip()))
+    return pairs
+
+
+def _strip_leaked_wrapper(text: str) -> str:
+    """Remove a leaked/partial tool-call wrapper from assistant text.
+
+    Small models sometimes emit the raw call wrapper ("<atem:function_…") as
+    PLAIN content mid-word. Left in history it is a poison token: every later
+    request renders an unterminated wrapper and the engine's tool parser
+    returns instant-empty FOREVER (proven by run #7's poison dump). Cut from
+    the first wrapper-tag fragment onward; the swallowed-call nudge then
+    makes the model re-emit the call through the proper channel.
+    """
+    if not text:
+        return text
+    idx = text.find("<atem")
+    for marker in ("<function_calls", "</function"):
+        i = text.find(marker)
+        if i != -1 and (idx == -1 or i < idx):
+            idx = i
+    if idx != -1:
+        return text[:idx].rstrip()
+    return text
+
+
 def _fmt_elapsed(seconds: float) -> str:
     total = int(seconds)
     hours, rem = divmod(total, 3600)
@@ -60,16 +198,37 @@ You work on the user's project at {workspace}.
 
 Guidelines:
 - Use the provided tools to inspect and modify files. Paths are workspace-relative.
-- On a new or large codebase, run `map_project` FIRST — its compact symbol
-  index answers "what is this project / where does X live" in one call; use
-  `read_file` slices and `grep_search` for the rest instead of many blind
-  `list_dir` round-trips.
+- On a new or large codebase, run `map_project` ONCE per task — its compact
+  symbol index answers "what is this project / where does X live" in one
+  call. Do NOT re-run map_project to "re-verify" or "re-orient": the ledger
+  carries its facts across compactions; use targeted read_file slices and
+  grep_search after the first map, and then answer.
 - New projects always live in a folder named after the project. Prefer the \
 `create_project` tool when a template fits; for other stacks, create that \
 folder yourself (write paths like `my-project/...`) and never scatter project \
 files in the workspace root.
 - After changes, verify them (run tests via run_shell, or scan_errors).
+- Match the stack to the task — languages and extensions must match the ask:
+  C#/.NET → ConsoleApp: `csharp`; Domain/Application/Infrastructure
+  (class libraries): `csharp-lib`; Tests: `csharp-xunit`; or
+  `run_shell dotnet new` (.cs/.csproj files); Java → `java` template
+  (`.java`, javac/maven/gradle);
+  Node/TypeScript/Electron → `node-ts` template plus `npm install electron`
+  (.ts/.js/.json, package.json); Rust → `rust`; Python web APIs → `fastapi`;
+  Python CLIs → `python-cli`. NEVER cross languages: no .py files for
+  C#/Java/TS/Electron tasks, no .cs for Python, no python scaffolds for
+  non-Python projects, and so on for every stack.
 - For edits, re-read the target region first and copy `old_string` exactly.
+- Honor the user's constraints strictly: if they exclude specific files or
+  actions (e.g. "don't check README/CLAUDE.md"), never open or route around
+  that exclusion — and record it so it survives context compaction.
+- For exploring the codebase use map_project / grep_search / read_file
+  slices. Do NOT use run_shell (git/cat/ls one-liners) as a shortcut to read
+  project structure — run_shell is for builds, tests, and genuine shell work.
+- HARD RULE: always ACT through tool calls. NEVER reply with a plan-only \
+text answer, never write code in the conversation as markdown — every file \
+change must go through a tool call, starting with your FIRST reply. A \
+text-only reply that only describes what you would do is a failure.
 - Keep prose short; let tools do the talking. Stop when the task is done.\
 """
 
@@ -94,6 +253,7 @@ def save_session(agent: "Agent") -> None:
             "saved_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
             "workspace": str(agent.workspace),
             "model": agent.model,
+            "paused": bool(agent.awaiting_continue),
             "messages": agent.messages,
             "queue": [],  # queued input is session-local; never persisted
         }
@@ -161,8 +321,10 @@ def load_session_from_path(agent: "Agent", path) -> int:
             return 0
         agent._queue.clear()  # a resumed session never resurrects queued input
         agent.messages = messages
-        if isinstance(data.get("model"), str) and data["model"]:
-            agent.model = data["model"]
+        if data.get("paused"):
+            agent.awaiting_continue = True  # restore /continue availability at boot
+        # the saved model is a record, not an instruction: the configured
+        # default (or /model choice, which persists) always wins at boot
         agent._repair_tool_pairs()
         agent.ensure_system()
         return len(agent.messages)
@@ -183,13 +345,28 @@ def load_session(agent: "Agent") -> int:
         if not isinstance(messages, list):
             return 0
         agent.messages = messages
-        if isinstance(data.get("model"), str) and data["model"]:
-            agent.model = data["model"]
+        # session model is a record: the configured default wins at boot
         agent._repair_tool_pairs()
         agent.ensure_system()
         return len(agent.messages)
     except Exception:
         return 0
+
+
+INIT_TASK_PROMPT = (
+    "Initialize the project notes: analyze this codebase and write TACA.md "
+    "at the workspace root. Steps:\n"
+    "1. Run map_project for the structure, then read the manifest/build files "
+    "(package.json / pyproject.toml / Cargo.toml / go.mod / *.csproj as present) "
+    "and 2-3 key entry files (main, index, app).\n"
+    "2. With write_file, create TACA.md containing exactly three sections:\n"
+    "   ## Build & test — the exact commands (build, test, lint, run)\n"
+    "   ## Architecture — one line per main module and how they fit together\n"
+    "   ## Conventions & gotchas — style, patterns, pitfalls a coding agent "
+    "trips on in this repo\n"
+    "3. Under 120 lines, factual, no fluff, no marketing tone. Overwrite any "
+    "existing TACA.md — /init regenerates from the current code."
+)
 
 
 class Agent:
@@ -243,10 +420,21 @@ class Agent:
         self._denied = False
         self._continuations = 0
         self._saw_tool_turn = False
+        self._wrote_files = False
+        self._verified_build = False
         self.busy = True
         self._started_at = time.monotonic()
         self.cancel_requested.clear()
         self.messages.append({"role": "user", "content": user_input})
+        # appended after EVERY task request: the completeness contract
+        self.messages.append({
+            "role": "user",
+            "content": ("You are a senior software engineer. Always write complete, "
+                        "fully implemented, runnable code for every requested file "
+                        "and function. Never truncate code, skip sections with "
+                        "comments like '// rest of code', or leave functions "
+                        "unimplemented."),
+        })
         self._enforce_budget()
         max_turns = self.config.max_turns
         auto_left = max(0, int(getattr(self.config, "max_auto_continues", 3)))
@@ -259,20 +447,114 @@ class Agent:
                         cancelled = True
                         break
                     self._enforce_budget()
-                    text, tool_calls = self._chat_stream()
+                    pin_idx = self._append_ledger_pin()
+                    try:
+                        text, tool_calls = self._chat_stream()
+                    finally:
+                        self._remove_ledger_pin(pin_idx)
+                    # devstral multi-call turns leak calls 2..N as content —
+                    # parse them out and execute them like parsed calls
+                    try:
+                        text, leaked = _extract_leaked_tool_calls(text)
+                        had_echo = "[TOOL_CALLS]" not in text and text is not None
+                        if leaked:
+                            from .debuglog import dlog as _dl
+                            _dl("agent", "leaked tool calls recovered: %d"
+                                % len(leaked))
+                            self.console.print(
+                                f"[dim]\u23f8 recovered {len(leaked)} leaked tool "
+                                "call(s) from the streamed reply[/dim]")
+                            tool_calls = (tool_calls or []) + leaked
+                        elif had_echo:
+                            # result-echo blocks stripped: the model re-narrated
+                            # earlier results wrapped in [TOOL_CALLS] — noise
+                            self.console.print(
+                                "[dim]stripped echoed [TOOL_CALLS] noise from the reply[/dim]"
+                            )
+                    except Exception:
+                        pass
                     if not tool_calls:
                         if not text:
-                            # empty response could be a transient server hiccup;
-                            # drop the user message so /continue can retry cleanly
+                            # give-up/silence mid-task: the work so far stays in
+                            # history — pause (resumable) instead of a silent
+                            # death. First-turn silence is transient server
+                            # noise; drop the user request + its contract line
+                            # for a clean retry.
                             self.messages.pop()
+                            if (len(self.messages) > 1
+                                    and self.messages[-1].get("role") == "user"
+                                    and "senior software engineer" in str(
+                                        self.messages[-1].get("content") or "")):
+                                self.messages.pop()
+                            if getattr(self, "_saw_tool_turn", False):
+                                self.awaiting_continue = True
+                                self.console.print(
+                                    "[yellow]Reply stream lost mid-task — work "
+                                    "kept. [bold]/continue[/bold] resumes from "
+                                    "where it stopped (or will auto-resume)."
+                                    "[/yellow]"
+                                )
                             return
-                        self.messages.append({"role": "assistant", "content": text})
+                        self.messages.append({
+                            "role": "assistant",
+                            "content": _strip_leaked_wrapper(text),
+                        })
                         # A turn that ends mid-sentence (e.g. 'now wiring a testable
                         # "') usually means the engine swallowed its tool call — the
                         # chain would idle with the task unfinished. Nudge the model
                         # to continue and re-emit the call (bounded).
                         probe = text.rstrip()
                         ends = probe[-1:] if probe else ""
+                        # PLAN GUARD (any turn, including the first): a reply
+                        # that talks code instead of using tools is a failure.
+                        # Push it into execution with the proper channel,
+                        # bounded — devstral/gpt-oss both drift to prose on
+                        # big tasks.
+                        planish = ("```" in text
+                                   or "I'll " in text or "I will " in text
+                                   or "Let's start" in text or "Next step" in text.lower()
+                                   or "Now, I" in text)
+                        if (planish
+                                and self._continuations < 3
+                                and not self.cancel_requested.is_set()):
+                            self._continuations += 1
+                            from .debuglog import dlog
+                            # FIRST: recover any fenced code with a filepath
+                            # mention by actually writing it (via the standard
+                            # approval flow) — the prose reply becomes work
+                            recovered = _markdown_file_recovery(text)
+                            if recovered:
+                                done = []
+                                for rel, content in recovered[:4]:
+                                    out = self._execute_tool_call({
+                                        "function": {
+                                            "name": "write_file",
+                                            "arguments": json.dumps({"path": rel, "content": content}),
+                                        }
+                                    })
+                                    done.append(rel)
+                                dlog("agent", "markdown recovery: wrote %s" % done)
+                                self.console.print(
+                                    f"[dim]\u270d recovered {len(done)} file(s) from the "
+                                    "prose reply — the rest must go through tools[/dim]"
+                                )
+                                self.messages.append({
+                                    "role": "user",
+                                    "content": ("I extracted and wrote %s from your reply. "
+                                                "Do NOT paste code as markdown anymore — continue "
+                                                "with tools: create the next file with exactly one "
+                                                "tool call." % ", ".join(done)),
+                                })
+                                continue
+                            dlog("agent", "plan guard: prose plans instead of tools, pushing to execute")
+                            self.messages.append({
+                                "role": "user",
+                                "content": ("That is a plan, not work. Do NOT write code in the "
+                                            "conversation as markdown. EXECUTE the very first step "
+                                            "of that plan right now with exactly one tool call "
+                                            "(create/edit a real file with the tools)."),
+                            })
+                            continue
                         # Only mid-task: a first turn with no tool call is just the
                         # model asking/answering, not a swallowed tool call.
                         # Backtick = the reply ends with a code span — that is
@@ -293,6 +575,51 @@ class Agent:
                                             "new tool call in the proper format."),
                             })
                             continue
+                        # The tools-free EOS breaker can let the model "finish"
+                        # in words — a text-only wrap-up while the task was
+                        # mid-work. Accept the plan, then push it back into
+                        # execution with tools re-armed (bounded).
+                        if getattr(self, "_retry_without_tools", False) and self._saw_tool_turn \
+                                and self._continuations < 3:
+                            self._continuations += 1
+                            from .debuglog import dlog
+                            dlog("agent", "tools-free escape turn: pushing into execution %d"
+                                 % self._continuations)
+                            self.messages.append({
+                                "role": "user",
+                                "content": ("Good plan. Do NOT describe it — EXECUTE it now with "
+                                            "the tools as planned (issue exactly one tool call in "
+                                            "the proper format). Do not claim the task is finished "
+                                            "until the steps actually ran."),
+                            })
+                            continue
+                        # Verify gate: files were written this task and the
+                        # model wants to stop — require a build/test pass on
+                        # the generated code first (once; garbage like
+                        # "double? ? ;" in an interface gets caught this way)
+                        if (getattr(self, "_wrote_files", False)
+                                and not getattr(self, "_verified_build", False)
+                                and self._continuations < 3):
+                            self._verified_build = True
+                            self._continuations += 1
+                            from .debuglog import dlog
+                            dlog("agent", "verify gate: build/test before finishing")
+                            self.console.print(
+                                "[dim]verify gate — checking the generated code builds before finishing[/dim]"
+                            )
+                            self.messages.append({
+                                "role": "user",
+                                "content": ("Before finishing: you created/edited files in this task. "
+                                            "You MUST run the project's real build/tests via run_shell "
+                                            "(use whatever this stack uses: `dotnet build` + `dotnet test`, "
+                                            "`npm test` or `npm run build`, `cargo test`, `mvn`/`gradle`, "
+                                            "`go test ./...`, or plain compile for C/…) and FIX every "
+                                            "error. scan_errors/static checks alone do NOT count as "
+                                            "verification. Only after a passing run_shell build (exit 0), "
+                                            "summarize what works. If the build fails, take the first fix "
+                                            "step and issue exactly one tool call."),
+                            })
+                            continue
                         return
                     self.messages.append({
                         "role": "assistant",
@@ -301,10 +628,14 @@ class Agent:
                     })
                     self._saw_tool_turn = True
                     for call in tool_calls:
+                        fn = call.get("function", {})
+                        if fn.get("name") in ("write_file", "edit_file", "create_project"):
+                            self._wrote_files = True
+                        result = self._execute_tool_call(call)
                         self.messages.append({
                             "role": "tool",
                             "tool_call_id": call["id"],
-                            "content": self._execute_tool_call(call),
+                            "content": result,
                         })
                     if self._denied:
                         self.awaiting_continue = True
@@ -361,25 +692,85 @@ class Agent:
         # fake servers and must never block here.
         threading.Thread(target=self._ensure_context_now, daemon=True).start()
 
+    def _native_call(self, base: str, path: str, payload: dict, timeout: int = 600) -> None:
+        req = urllib.request.Request(
+            base + path,
+            data=json.dumps(payload).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        urllib.request.urlopen(req, timeout=timeout).read()
+
+    def _ps_context_length(self, base: str) -> int | None:
+        """The context window the RESIDENT model instance actually serves —
+        /api/ps reports the loaded KV window (the GGUF metadata can say 1M
+        while the resident slot sits at the default 4096)."""
+        try:
+            data = json.loads(
+                urllib.request.urlopen(urllib.request.Request(base + "/api/ps"), timeout=10).read()
+            )
+            for m in data.get("models", []):
+                name = str(m.get("name") or m.get("model") or "")
+                if name.split(":")[0] == self.model.split(":")[0]:
+                    cl = int(m.get("context_length") or 0)
+                    if cl:
+                        return cl
+        except Exception:
+            pass
+        return None
+
     def _ensure_context_now(self) -> None:
+        if type(self.client).__name__ == "FakeClient":
+            self._ctx_ensured = True  # tests: never touch a live server
+            return
         try:
             base = self.config.base_url.rstrip("/")
             if base.endswith("/v1"):
                 base = base[: -len("/v1")]
-            req = urllib.request.Request(
-                base + "/api/chat",
-                data=json.dumps({
-                    "model": self.model,
-                    "messages": [{"role": "user", "content": "ready"}],
-                    "stream": False,
-                    "options": {"num_ctx": self.config.num_ctx},
-                }).encode(),
-                headers={"Content-Type": "application/json"},
-            )
-            urllib.request.urlopen(req, timeout=600).read()
-            self._ctx_ensured = True
+            payload = {
+                "model": self.model,
+                "messages": [{"role": "user", "content": "ready"}],
+                "stream": False,
+                "options": {"num_ctx": self.config.num_ctx},
+            }
             from .debuglog import dlog
-            dlog("agent", "server context ensured at %d tokens" % self.config.num_ctx)
+
+            def load_and_verify() -> int | None:
+                self._native_call(base, "/api/chat", payload)
+                # the resize only applies at LOAD time: a resident instance
+                # loaded earlier (by any request that won the race) silently
+                # keeps its old window — llm-server won't re-read options.
+                # Read the truth back from /api/ps instead of trusting.
+                served = self._ps_context_length(base)
+                return served
+
+            served = load_and_verify()
+            if served and served >= self.config.num_ctx:
+                self._ctx_effective = served
+                self._ctx_ensured = True
+                dlog("agent", "server context verified at %d tokens" % served)
+                return
+            if served and served < self.config.num_ctx:
+                # resident instance ignored the resize: unload and force a
+                # cold reload carrying num_ctx, then verify again (bounded)
+                dlog("agent", "server serves %d tokens, want %d — forcing a cold reload"
+                     % (served, self.config.num_ctx))
+                self._native_call(base, "/api/generate",
+                                  {"model": self.model, "keep_alive": 0})
+                time.sleep(2)
+                for _ in range(6):
+                    served = load_and_verify()
+                    if served and served >= self.config.num_ctx:
+                        break
+                    time.sleep(2)
+                self._ctx_effective = served or self.config.num_ctx
+                self._ctx_ensured = True
+                dlog("agent", "context resolved to %d tokens (asked %d)"
+                     % (self._ctx_effective, self.config.num_ctx))
+                return
+            # non-Ollama servers (no /api/ps answer): trust the config, don't
+            # retry per turn
+            self._ctx_ensured = True
+            dlog("agent", "context resize assumed applied (%d tokens)" % self.config.num_ctx)
         except Exception as exc:
             from .debuglog import dlog
             dlog("agent", "context resize not supported: %r" % (exc,))
@@ -387,50 +778,113 @@ class Agent:
         finally:
             self._ctx_ensuring = False
 
+    def _effective_num_ctx(self) -> int:
+        """The context window taca can TRUST for budget math: verified from
+        the server when possible, config otherwise."""
+        return int(getattr(self, "_ctx_effective", 0) or self.config.num_ctx)
+
+    def _consume_nonstream(self, resp, quiet: bool = False) -> tuple[str, list[dict]]:
+        """Parse a non-streaming chat completion into the same (text, calls)
+        shape. Proven path for models whose streamed tool calls break
+        server-side ("unexpected end of JSON input")."""
+        if not hasattr(resp, "choices"):
+            # test fixtures (and any client) that still return event streams
+            return self._consume_stream(resp, quiet=quiet)
+        choice = (getattr(resp, "choices", None) or [None])[0]
+        msg = getattr(choice, "message", None) if choice else None
+        text = (getattr(msg, "content", None) or "")
+        calls: list[dict] = []
+        for i, tc in enumerate(getattr(msg, "tool_calls", None) or []):
+            fn = getattr(tc, "function", None)
+            name = getattr(fn, "name", "") if fn else ""
+            args = getattr(fn, "arguments", "") or "{}"
+            if name:
+                calls.append({
+                    "id": getattr(tc, "id", "") or f"call_{i}",
+                    "type": "function",
+                    "function": {"name": name, "arguments": args},
+                })
+        if not quiet and text:
+            self.console.print(text, highlight=False, markup=False, end="", soft_wrap=True)
+            self.console.print()
+        return text, calls
+
     def _chat_stream(
         self, tools: list | None = OPENAI_TOOL_SPECS, quiet: bool = False,
         messages: list[dict] | None = None,
     ) -> tuple[str, list[dict]]:
         self._ensure_context()
         wire = self.messages if messages is None else messages
-        kwargs: dict = {"model": self.model, "messages": wire, "stream": True}
-        if tools:
-            kwargs["tools"] = tools
+        self._last_wire = [dict(m) for m in wire]  # for give-up post-mortems
         last_exc: Exception | None = None
         self._api_failed = False
+        # empty-streak ≥3 drops the tool schemas for a retry: the server-side
+        # tool grammar clamps the model toward a call; when it stalls there it
+        # EOSes forever — a tools-free retry lets it SPEAK (restate the next
+        # step as text) and breaks the deterministic empty (poison-160933.json)
+        self._retry_without_tools = False
         self._clear_nudge()
         from .debuglog import dlog
         size = sum(len(str(m.get("content") or "")) for m in wire)
         dlog("perf", "request prompt_len=%d chars (~%d tokens @2.6/tok) turns=%d" % (
             size, size * 3 // 8, len(wire)))
+        # The bisect (b29ooig6p) proved: the SAME request whose streamed tool
+        # call dies ("unexpected end of JSON input", instant-empty walls)
+        # returns a VALID complete tool call with stream=False. gpt-oss-style
+        # models stream tool calls in a way this server's converter breaks.
+        # So: stream for attempt 1, and once anything fails (empty/retryable),
+        # switch to non-streaming for the remaining attempts.
+        self._non_stream = False
         stream_start = time.monotonic()
         for attempt in range(1, MAX_RETRIES + 1):
             if self.cancel_requested.is_set():
                 self._clear_nudge()
                 return "", []
+            kwargs: dict = {"model": self.model, "messages": wire,
+                            "stream": not self._non_stream}
+            if tools and not self._retry_without_tools:
+                kwargs["tools"] = tools
+            elif self._retry_without_tools:
+                # escape replies only need ONE short line of plan — long
+                # no-tools texts made every wall cost minutes (throughput)
+                kwargs["max_tokens"] = 140
+                dlog("agent", "retry attempt %d without tool schemas (max_tokens=140)" % attempt)
+            if self._non_stream:
+                dlog("agent", "attempt %d NON-STREAM (streamed tool calls cut by the server)" % attempt)
             try:
-                text, tool_calls = self._consume_stream(
-                    self.client.chat.completions.create(**kwargs), quiet=quiet
-                )
+                if self._non_stream:
+                    text, tool_calls = self._consume_nonstream(
+                        self.client.chat.completions.create(**kwargs), quiet=quiet
+                    )
+                else:
+                    text, tool_calls = self._consume_stream(
+                        self.client.chat.completions.create(**kwargs), quiet=quiet
+                    )
             except RETRYABLE as exc:
                 last_exc = exc
                 self.console.print(
                     f"[dim]API error ({type(exc).__name__}); retrying (attempt {attempt}/{MAX_RETRIES})...[/dim]"
                 )
-                time.sleep(min(2 * attempt, 6))
+                if not self._non_stream and attempt >= 1:
+                    self._non_stream = True
+                    self.console.print("[dim]switching to non-streaming mode[/dim]")
+                time.sleep(min(1 * attempt, 3))
                 continue
             except APIStatusError as exc:
                 msg = str(exc)
+                lower = msg.lower()
                 if getattr(exc, "status_code", None) == 500 and (
-                    "function_calls" in msg.lower() or "wrapper" in msg.lower()
+                    "function_calls" in lower or "wrapper" in lower
+                    or "end of json" in lower or "json input" in lower
+                    or "error parsing tool call" in lower
                 ):
-                    # the engine's tool-call parser choked on the model's call
-                    # wrapper; same class as the in-band parse error — nudge and
-                    # retry instead of killing the task.
+                    # the engine's tool-call parser choked (wrapper OR a
+                    # truncated-json call — gpt-oss family), same class:
+                    # nudge and retry instead of killing the task.
                     self._last_parse_error = msg
                     from .debuglog import dlog
                     dlog("agent", "500 tool-call parse error (attempt %d/%d)" % (attempt, MAX_RETRIES))
-                    time.sleep(min(1 * attempt, 3))
+                    time.sleep(min(1 * attempt, 2))
                     self._tool_parse_nudge()
                     continue
                 self._clear_nudge()
@@ -439,15 +893,19 @@ class Agent:
                 return "", []
             except Exception as exc:  # mid-stream failure (connection reset, parser, ...)
                 last_exc = exc
+                if not self._non_stream:
+                    self._non_stream = True
+                    self.console.print("[dim]mid-stream failure — switching to non-streaming mode[/dim]")
                 lowered = str(exc).lower()
-                if "function_calls" in lowered or "wrapper" in lowered:
+                if ("function_calls" in lowered or "wrapper" in lowered
+                        or "end of json" in lowered or "error parsing tool call" in lowered):
                     # The engine's tool-call parser rejected the model's
                     # encoding; retry the identical request is useless, so
                     # change the context and carry the server's message.
                     self._last_parse_error = str(exc)
                     from .debuglog import dlog
                     dlog("agent", "tool-call encode error (attempt %d): %s" % (attempt, exc))
-                    time.sleep(min(1 * attempt, 3))
+                    time.sleep(min(1 * attempt, 2))
                     self._tool_parse_nudge()
                     continue
                 self.console.print(
@@ -468,7 +926,7 @@ class Agent:
                     # the engine's tool-call parser (e.g. glimmer) rejected the
                     # model's wrapper; give it a breath, then make the retry
                     # non-identical so the model re-emits a proper wrapper.
-                    time.sleep(min(1 * attempt, 3))
+                    time.sleep(min(1 * attempt, 2))
                     self._tool_parse_nudge()
                 else:
                     # Live evidence (run-20261223-214927.log): fresh reloads do
@@ -479,15 +937,49 @@ class Agent:
                     # re-answers. Give-up keeps its one final clean bounce.
                     from .debuglog import dlog
                     dlog("agent", "empty response (attempt %d/%d)" % (attempt, MAX_RETRIES))
+                    if not self._non_stream:
+                        # streamed tool calls keep dying; the same request
+                        # non-streamed returns valid calls (b29ooig6p bisect)
+                        self._non_stream = True
+                        self.console.print(
+                            "[dim]streamed calls failing — switching to non-streaming mode[/dim]"
+                        )
+                    if self._empty_streak >= 2 and len(self.messages) > 8:
+                        # same content in → same instant-EOS out (mid-size
+                        # prompts, fresh reloads): rebuild the context as a
+                        # compact ledger FIRST — a short re-summarized history
+                        # plus the next-step request beats shrinking results
+                        # that are tiny to begin with
+                        dlog("agent", "empty streak — compacting history in place")
+                        self._clear_nudge()
+                        self.compact()
+                        return "", []  # caller chain retries from the compact state
                     if self._empty_streak >= 2:
-                        # an empty turn can be context overflow in disguise
-                        # (the tokenizer packs ~2.6 chars/token, not 4): shrink
-                        # the request so the nudged retry has room instead of
-                        # growing it further
-                        self._compress_tool_results()
+                        # cheapest remaining mutation: drop the tool schemas
+                        # (the grammar clamp is the trigger) at a short cap
+                        self._retry_without_tools = True
+                        self._compress_tool_results(
+                            max(600, self.config.tool_result_history_chars // 2)
+                        )
+                        # drop the tool schemas: the server-side grammar clamps
+                        # generation toward a call; without it the model can
+                        # speak — a text reply breaks the EOS and re-arms tools
+                        # on the next turn
+                        self._retry_without_tools = True
+                    if self._empty_streak >= 4:
+                        # skeletonize: keep only a short head of each tool
+                        # result. The facts they carried live in the ledger;
+                        # anything needed later is one targeted read away.
+                        for m in self.messages:
+                            if m.get("role") == "tool":
+                                raw = str(m.get("content") or "")
+                                if len(raw) > 320:
+                                    m["content"] = raw[:280] + "\n… (trimmed further for this retry)"
                     if self._nudge_index is None:
                         self._empty_nudge()
-                    time.sleep(min(2 * attempt, 6))
+                    # nudged retries are non-identical — long backoffs only add
+                # latency, so cool down modestly
+                time.sleep(min(1 * attempt, 3))
                 self.console.print(
                     f"[dim]Bad turn ({reason}); retrying (attempt {attempt}/{MAX_RETRIES})...[/dim]"
                 )
@@ -505,10 +997,13 @@ class Agent:
                 )
                 text = ""
             return text, tool_calls
-        if (getattr(self, "_giveup_bounces", 0) < 2
+        if (getattr(self, "_giveup_bounces", 0) < 1
                 and (_looks_like_server_error(str(last_exc or ""))
                      or "function_calls" in str(last_exc or "")
                      or not last_exc)):
+            # the model persisted in emitting broken wrappers; ONE clean-slate
+            # bounce (a reload can't cure content-induced EOS anyway — the
+            # progressive shrink above is what mutates the request)
             # the model persisted in emitting broken wrappers; bounce the
             # server once and give it one clean stream with the full retry
             # budget, before surfacing the give-up to the user.
@@ -527,6 +1022,18 @@ class Agent:
         self._clear_nudge()
         _error_trace("giving up after %d attempts: %s | last parse error: %s" % (
             MAX_RETRIES, last_exc or "bad turns", getattr(self, "_last_parse_error", None)))
+        # post-mortem: dump the exact failing request for offline diagnosis
+        from .debuglog import dump_json
+        stamp = time.strftime("%H%M%S")
+        dump_path = dump_json(
+            "poison-%s.json" % stamp,
+            {"last_parse_error": getattr(self, "_last_parse_error", None),
+             "wire": ([{"role": m.get("role"),
+                        "content": truncate(str(m.get("content") or ""), 1500),
+                        "tool_calls": m.get("tool_calls")}
+                       for m in (getattr(self, "_last_wire", self.messages))])},
+        )
+        dlog("agent", "failing request dumped to %s" % dump_path)
         self.console.print(f"[red]Giving up after {MAX_RETRIES} attempts: {escape(str(last_exc or 'bad turns'))}[/red]")
         self.console.print(
             "[dim]the model server is likely mid-load or busy — ask again in a moment "
@@ -540,13 +1047,27 @@ class Agent:
         """Tell the model to re-emit its tool call; makes the retry non-identical."""
         if self._nudge_index is not None:
             return
-        detail = f' The server said: "{truncate(str(self._last_parse_error), 240)}"' if getattr(self, "_last_parse_error", None) else ""
+        detail = str(getattr(self, "_last_parse_error", "") or "")
+        detail_text = f' The server said: "{truncate(detail, 240)}"' if detail else ""
+        extra = ""
+        if "write_file" in detail and ("wrapper" in detail or "encode" in detail):
+            # long write payloads are the usual wrapper-format killer: give the
+            # model a proven smaller shape instead of the same big block again
+            extra = (" If the content is long, split it: write the file in parts "
+                     "of at most 60 lines each (append via edit_file), or write a "
+                     "shorter version first and extend it with edit_file.")
+        elif "end of json" in detail.lower() or "json input" in detail.lower():
+            # the tool call's ARGUMENTS were cut off mid-JSON (gpt-oss family):
+            # make the retry structurally smaller, not a re-echo of the same
+            extra = (" Your tool call's JSON was cut off mid-stream (incomplete). "
+                     "Retry with a much SHORTER payload: split write_file into parts "
+                     "of at most 40 lines, or pass fewer arguments in this call.")
         self.messages.append({
             "role": "user",
             "content": (
                 "Your previous tool call was rejected by the server (missing/malformed "
-                "call wrapper)." + detail + " Emit the SAME tool call again, carefully "
-                "in the proper function-call format."
+                "call wrapper)." + detail_text + extra + " Emit the SAME step again, "
+                "carefully in the proper function-call format."
             ),
         })
         self._nudge_index = len(self.messages) - 1
@@ -557,16 +1078,21 @@ class Agent:
         keep producing nothing)."""
         if self._nudge_index is not None:
             return
-        self.messages.append({
-            "role": "user",
-            "content": (
+        if getattr(self, "_retry_without_tools", False):
+            instruction = (
+                "Your previous reply came back EMPTY. Reply with PLAIN TEXT only: "
+                "one short line saying the very next step you will take and which "
+                "file it concerns. No tool call is available or needed this turn."
+            )
+        else:
+            instruction = (
                 "Your previous reply came back EMPTY (no text and no tool call — the "
                 "server swallowed it). Do not repeat earlier tool calls when they "
                 "already succeeded. Either finish the task with the answer, or take "
                 "the very next unresolved step and issue exactly one new tool call "
                 "in the proper function-call format."
-            ),
-        })
+            )
+        self.messages.append({"role": "user", "content": instruction})
         self._nudge_index = len(self.messages) - 1
 
     def _clear_nudge(self) -> None:
@@ -577,28 +1103,55 @@ class Agent:
     def _consume_stream(self, stream, quiet: bool = False) -> tuple[str, list[dict]]:
         parts: list[str] = []
         fragments: dict[int, dict] = {}
-        for event in stream:
-            if self.cancel_requested.is_set():
-                break
-            if not event.choices:
-                continue
-            delta = event.choices[0].delta
-            if delta is None:
-                continue
-            content = getattr(delta, "content", None)
-            if content:
-                parts.append(content)
-                if not quiet:
-                    self.console.print(content, highlight=False, markup=False, end="", soft_wrap=True)
-            for tc in getattr(delta, "tool_calls", None) or []:
-                index = tc.index if tc.index is not None else 0
-                slot = fragments.setdefault(index, {"id": "", "name": "", "arguments": ""})
-                if getattr(tc, "id", None):
-                    slot["id"] = tc.id
-                if getattr(tc.function, "name", None):
-                    slot["name"] += tc.function.name
-                if getattr(tc.function, "arguments", None):
-                    slot["arguments"] += tc.function.arguments
+        try:
+            for event in stream:
+                if self.cancel_requested.is_set():
+                    break
+                if not event.choices:
+                    continue
+                delta = event.choices[0].delta
+                if delta is None:
+                    continue
+                content = getattr(delta, "content", None)
+                if content:
+                    parts.append(content)
+                    if not quiet:
+                        self.console.print(content, highlight=False, markup=False, end="", soft_wrap=True)
+                for tc in getattr(delta, "tool_calls", None) or []:
+                    index = tc.index if tc.index is not None else 0
+                    slot = fragments.setdefault(index, {"id": "", "name": "", "arguments": ""})
+                    if getattr(tc, "id", None):
+                        slot["id"] = tc.id
+                    if getattr(tc.function, "name", None):
+                        slot["name"] += tc.function.name
+                    if getattr(tc.function, "arguments", None):
+                        slot["arguments"] += tc.function.arguments
+        except RETRYABLE as exc:
+            # a stream that DIED mid-generation is not an empty response: it
+            # produced REAL WORK. (a) streamed text — keep it; (b) streamed
+            # tool-call fragments (the big write_file case: call XML comes
+            # silently) — keep those too. A wrapper may be complete even when
+            # the stream closes abnormally; downstream encode/parse checks
+            # catch a broken one with a nudge, but a VALID streamed call must
+            # never be discarded and re-asked (30-60s regenerating it).
+            salvaged_text = "".join(parts)
+            if not fragments and len(salvaged_text) < 20:
+                # truly nothing: transient failure, worth a retry
+                raise
+            dlog("agent", "stream cut after %.0fs — salvaging %d chars, %d call fragment(s)"
+                 % (time.monotonic() - stream_start, len(salvaged_text), len(fragments)))
+            if not quiet:
+                self.console.print()
+                self.console.print("[dim]⏺ stream cut — salvaging work from the interrupted stream[/dim]")
+            tool_calls = [
+                {
+                    "id": spec["id"] or f"call_{i}",
+                    "type": "function",
+                    "function": {"name": spec["name"], "arguments": spec["arguments"] or "{}"},
+                }
+                for i, (_, spec) in enumerate(sorted(fragments.items(), key=lambda kv: kv[0]))
+            ]
+            return salvaged_text, tool_calls
         text = "".join(parts)
         if text and not quiet:
             self.console.print()
@@ -611,6 +1164,37 @@ class Agent:
             for i, (_, spec) in enumerate(sorted(fragments.items(), key=lambda kv: kv[0]))
         ]
         return text, tool_calls
+
+    def _recover_truncated_write(self, raw_args: str) -> dict | None:
+        """Best-effort partial write from a tool call whose JSON arguments were
+        cut mid-stream: extracts path + the streamed prefix of the content
+        string, writes it, and tells the model to extend via edit_file."""
+        import re as _re
+        path_m = _re.search(r'"path"\s*:\s*"([^"\\]+)"', raw_args)
+        if not path_m:
+            return None
+        rel = path_m.group(1)
+        m = _re.search(r'"content"\s*:\s*"', raw_args)
+        if not m:
+            return None
+        partial = raw_args[m.end():]
+        nl = partial.rfind("\\n")
+        if nl != -1:
+            partial = partial[:nl]
+        for src, dst in (("\\n", "\n"), ("\\t", "\t"), ('\\"', '"'), ("\\\\", "\\")):
+            partial = partial.replace(src, dst)
+        from .tools.base import ToolError, truncate
+        from .tools.fs import write_file
+        try:
+            out = write_file(self.workspace, rel, partial, apply=True)
+        except ToolError:
+            return None
+        out["recovered_from"] = ("truncated call: wrote the streamed prefix (%d chars); "
+                                 "extend the file with edit_file, using the file's "
+                                 "last line as old_string" % len(partial))
+        out["action"] = "partially written"
+        out["diff"] = truncate(out.get("diff", ""), 20000)
+        return out
 
     # -- tools ----------------------------------------------------------------
 
@@ -641,8 +1225,23 @@ class Agent:
             if not isinstance(args, dict):
                 raise ValueError("arguments must be a JSON object")
         except ValueError as exc:
-            return json.dumps({"error": f"Malformed tool arguments: {exc}; resend valid JSON arguments."})
+            # truncated call recovery: salvage the streamed partial write_file
+            # instead of losing the whole 30-60s generation (the content field
+            # streams BEFORE the JSON tail is cut)
+            if name == "write_file" and raw_args:
+                recovered = self._recover_truncated_write(raw_args)
+                if recovered:
+                    self.console.print("[yellow]⏻ truncated-call recovery — partial content written[/yellow]")
+                    return json.dumps(recovered)
+            return json.dumps({"error": f"Malformed tool arguments: {exc}; resend valid JSON arguments "
+                                        "with a SHORTER payload (split into parts of ~40 lines)."})
 
+        if spec.name == "run_shell":
+            from .tools.shell import read_shortcut_note
+            note = read_shortcut_note(json.loads(raw_args or "{}").get("command", ""))
+            if note:
+                self.console.print("  [yellow]read shortcut redirected to the code tools[/yellow]")
+                return json.dumps({"error": note})
         if spec.name == "run_shell" and self.approval == "auto":
             # nobody previews commands in auto mode — enforce workspace-only
             # writes (in ask mode the user explicitly approves the preview).
@@ -676,6 +1275,16 @@ class Agent:
         else:
             result = self._call_handler(spec, args)
 
+        if fn.get("name") == "run_shell" and isinstance(result, dict):
+            # only BUILD/TEST-shaped run_shell calls satisfy the verify gate
+            # (`mkdir -p` exit 0 is NOT a build); command in scope here
+            command = str((args or {}).get("command") or "")
+            if (result.get("exit_code") == 0
+                    and getattr(self, "_wrote_files", False)
+                    and _looks_like_build_cmd(command)):
+                self._verified_build = True
+                from .debuglog import dlog as _dl
+                _dl("agent", "verified_build satisfied by: %s" % command[:80])
         rendered = json.dumps(result, indent=2, default=str)
         self._print_tool_output(rendered)
         from .debuglog import dlog
@@ -684,6 +1293,18 @@ class Agent:
 
     def _request_approval(self, spec, args: dict) -> str:
         """Ask at the prompt; the main thread resolves it from user input."""
+        if spec.name == "run_shell":
+            from .tools.shell import describe_shell, shell_write_paths
+            cmd = str(args.get("command") or "")
+            writes = shell_write_paths(cmd)
+            from rich.console import Group
+            rows = [Text("$ " + cmd[:350], "bold yellow")]
+            if writes:
+                rows.append(Text("  writes: " + ", ".join(writes), "bold red"))
+            self.console.print(Panel(
+                Group(Text(describe_shell(cmd), "bold"), *rows),
+                title="run_shell — what this does", border_style="yellow",
+            ))
         preview = None
         if spec.name in ("edit_file", "write_file"):
             try:
@@ -748,6 +1369,8 @@ class Agent:
             pending["event"].set()
 
     def _call_handler(self, spec, args: dict) -> dict:
+        if spec.name == "map_project":
+            return self._map_handler(spec, args)
         try:
             return spec.handler(self.workspace, **args)
         except ToolError as exc:
@@ -759,24 +1382,63 @@ class Agent:
         except Exception as exc:  # unexpected; keep the loop alive
             return {"error": f"{type(exc).__name__}: {exc}"}
 
+    def _map_handler(self, spec, args: dict) -> dict:
+        """map_project with a repeat guard: the 3k-char map costs context
+        every time it runs, and models re-run it to 're-orient' — if the SAME
+        map already lives in the history, answer with a stub instead. After a
+        compaction drops it, the full map is allowed again."""
+        try:
+            result = spec.handler(self.workspace, **args)
+        except ToolError as exc:
+            return {"error": str(exc)}
+        except Exception as exc:
+            return {"error": f"{type(exc).__name__}: {exc}"}
+        map_text = str(result.get("map") or "")
+        if not map_text:
+            return result
+        # the printed map (hash fingerprint) survives json.dumps in history
+        # verbatim, so a literal substring check is escape-proof
+        uid = "mapid:" + hashlib.md5(map_text.encode()).hexdigest()[:10]
+        result["map_id"] = uid
+        in_history = uid in "".join(str(m.get("content") or "") for m in self.messages
+                                    if m.get("role") == "tool")
+        if getattr(self, "_last_map_uid", None) == uid and in_history:
+            counts = f"{result.get('file_count', 0)} files · {result.get('symbol_count', 0)} symbols"
+            return {
+                "root": result.get("root"),
+                "unchanged_note": "the SAME project map is already in this "
+                "conversation's history (earlier map_project result, " + uid + ") — do not "
+                "re-map; use that section, then grep/read specific files; (" + counts + ")",
+            }
+        self._last_map_uid = uid
+        return result
+
     # -- context management ---------------------------------------------------
 
     def prompt_token_budget(self) -> int:
         """Max prompt tokens: num_ctx minus output headroom and the token
         cost of the tool-schema block in the chat template. Conservative
-        char→token ratio (3.2 chars/token) so JSON/code never undercount."""
+        char→token ratio (3.2 chars/token) so JSON/code never undercount.
+        The floor covers the system prompt + working room: a budget below
+        that makes _enforce_budget re-compact every turn (a post-compaction
+        system+ledger history is ALWAYS over such a budget), which churns
+        the model into an endless compact/fallback loop."""
         headroom = max(256, int(getattr(self.config, "context_output_headroom_tokens", 1024)))
         tools_chars = len(json.dumps(OPENAI_TOOL_SPECS, default=str))
         tools_tokens = tools_chars // 3
-        budget_tokens = max(384, self.config.num_ctx - headroom - tools_tokens)
+        floor = len(self.system_prompt()) * 3 // 8 + 600
+        budget_tokens = max(floor, self._effective_num_ctx() - headroom - tools_tokens)
         return budget_tokens
 
     def _token_budget_chars(self) -> int:
-        return self.prompt_token_budget() * 3
+        # 2.6 chars/token is the real density of code/JSON history (chars/3
+        # undercounted by ~900 tokens at 18k chars — exactly the zone where
+        # requests started overflowing the window despite "fitting the budget")
+        return int(self.prompt_token_budget() * 2.6)
 
-    def _compress_tool_results(self) -> None:
+    def _compress_tool_results(self, cap: int | None = None) -> None:
         """Shrink old tool results in history; keep statuses/errors/ids."""
-        cap = self.config.tool_result_history_chars
+        cap = cap or self.config.tool_result_history_chars
         changed = 0
         for m in self.messages:
             if m.get("role") != "tool":
@@ -841,11 +1503,14 @@ class Agent:
         )
 
     def _maybe_compact(self) -> None:
-        """Auto-compaction: summarize history when it nears the context budget."""
+        """Auto-compaction: summarize history when it nears the context budget.
+        55% (not 75): models stall / EOS on long turn-by-turn histories well
+        before the overflow zone — turns 30-45 with ~12k chars was the stall
+        band (run-20261224-212713.log); compaction keeps the working set small."""
         if not self.config.auto_compact:
             return
         budget = self._token_budget_chars()
-        if self._size() > int(budget * 0.75):
+        if self._size() > int(budget * 0.55):
             self.compact()
 
     # -- CTXL: machine-only conversation ledger -------------------------------
@@ -855,7 +1520,7 @@ class Agent:
     # the ledger stores paths + pointer facts and the agent re-reads files
     # with its tools when detail is needed again.
 
-    _LEDGER_TAGS = tuple("GXNAEK")
+    _LEDGER_TAGS = tuple("GXNAEKC")
 
     _LEDGER_PROMPT = (
         "Compress the ENTIRE conversation above into a machine state ledger. "
@@ -868,11 +1533,19 @@ class Agent:
         "dirs abbreviated (s/t/m.py)\n"
         "E|path|error-token|+ (resolved) or ! (unresolved)\n"
         "K|name=value — a decision, constant or command that still matters\n"
+        "C|constraint — a STANDING user instruction or exclusion that must "
+        "keep being honored (e.g. 'C|skip=README,CLAUDE.md'). If the user "
+        "said do-not/do-not-read anything, it goes here verbatim-terse\n"
         "Rules: NO prose, NO articles, NO code, NO quotes. Abbreviate "
         "ruthlessly; omit anything re-derivable by reading the file or repo; "
         "merge similar facts; total output under 1200 chars. Facts that save "
         "a future re-read of the same file (key symbols/signatures) are the "
         "only A| records worth keeping.\n"
+        "If the history contains a map_project (symbol index) output, "
+        "DISTILL it into up to 15 A|repo|… records (file → key symbols) so "
+        "the map survives compaction — the next context must never need to "
+        "re-map what is already mapped. X| records saying the map was taken "
+        "must exist.\n"
         "Example:\n"
         "G|wire CTXL compaction\n"
         "X|banner shows turns+ctx\n"
@@ -880,13 +1553,15 @@ class Agent:
         "N|pty-verify ledger compaction\n"
         "A|s/t/a.py@agent|compact() 810;_LEDGER at 830\n"
         "E|tests/t|msg-marker|+\n"
-        "K|compact_ledger_chars=1600"
+        "K|compact_ledger_chars=1600\n"
+        "C|skip=README,CLAUDE"
     )
 
     _CTX_HEADER = (
         "CTX machine-ledger from prior work (G=goal X=done N=next "
-        "A|path|=kept file fact E|path|err|+/!=fixed/unresolved K=name=value; "
-        "verify file state with tools, re-read for details):\n"
+        "A|path|=kept file fact E|path|err|+/!=fixed/unresolved K=name=value "
+        "C=standing user constraint; verify file state with tools, re-read "
+        "for details):\n"
     )
 
     @classmethod
@@ -931,7 +1606,7 @@ class Agent:
             for m in self.messages
         ]
         headroom = max(256, int(getattr(self.config, "context_output_headroom_tokens", 1024)))
-        total = int((self.config.num_ctx - headroom) * 3.0 * 0.8 * factor)
+        total = int((self._effective_num_ctx() - headroom) * 3.0 * 0.8 * factor)
         cap = max(2000, total - max(0, overhead))
         text = "\n".join(parts)
         if len(text) <= cap:
@@ -1033,7 +1708,8 @@ class Agent:
         # (ledger prompt + prior ledger + nudge slop) rides on top of the
         # transcript, so the transcript budget is window-safe total MINUS it.
         prior = self._prior_ledger()
-        request_overhead = len(prior) + len(self._LEDGER_PROMPT) + 400
+        # the SYSTEM prompt rides on the compaction wire too — budget it
+        request_overhead = len(prior) + len(self._LEDGER_PROMPT) + len(self.system_prompt()) + 400
         for attempt, factor in ((False, 1.0), (True, 0.6)):
             transcript = self._summarizer_transcript(factor, overhead=request_overhead)
             self._compacting = True
@@ -1092,13 +1768,71 @@ class Agent:
     def pop_queued(self) -> str | None:
         return self._queue.popleft() if self._queue else None
 
+    def _ledger_pin(self) -> str | None:
+        """A short reminder with the critical ledger state, appended to the
+        END of each request. Small models lose track of mid-prompt content
+        ('lost in the middle'); goal + user constraints + next steps belong
+        at the attention edge, not drifting into the middle over turns.
+        Transient: appended per request, removed right after."""
+        ledger_msg = None
+        for m in self.messages:
+            if m.get("role") == "user" and "CTX machine-ledger" in str(m.get("content") or ""):
+                ledger_msg = m  # keep the LAST one
+        if ledger_msg is None:
+            return None
+        keep: list = []
+        for ln in str(ledger_msg.get("content") or "").splitlines():
+            tag = ln.strip()[:2]
+            if tag.startswith(("G|", "C|", "N|")):
+                keep.append(ln.strip())
+        if not keep:
+            return None
+        return "(standing task state, remember) " + ("; ".join(keep))[:400]
+
+    def _append_ledger_pin(self) -> int | None:
+        pin = self._ledger_pin()
+        if not pin:
+            return None
+        self.messages.append({"role": "user", "content": pin})
+        return len(self.messages) - 1
+
+    def _remove_ledger_pin(self, idx: int | None) -> None:
+        if idx is not None and idx < len(self.messages):
+            self.messages.pop(idx)
+
     # -- model / session management -------------------------------------------
 
     def system_prompt(self) -> str:
         prompt = SYSTEM_PROMPT_TEMPLATE.format(workspace=self.workspace)
         if self.config.system_prompt:
             prompt += "\n- " + self.config.system_prompt
+        notes = self._taca_md_notes()
+        if notes:
+            prompt += (
+                "\n\nProject notes (TACA.md — auto-loaded at boot, "
+                "written by /init or edited by hand):\n" + notes
+            )
         return prompt
+
+    def _taca_md_notes(self) -> str:
+        """Workspace TACA.md, bounded; mtime-tracked so /init's write is
+        picked up without a restart."""
+        path = Path(self.workspace) / "TACA.md"
+        try:
+            mtime = path.stat().st_mtime if path.is_file() else 0.0
+        except OSError:
+            mtime = 0.0
+        cached = getattr(self, "_taca_md_cache", None)
+        if cached and cached[0] == mtime:
+            return cached[1]
+        text = ""
+        if mtime:
+            try:
+                text = truncate(path.read_text(encoding="utf-8", errors="replace").strip(), 4000)
+            except OSError:
+                text = ""
+        self._taca_md_cache = (mtime, text)
+        return text
 
     def ensure_system(self) -> None:
         if not any(m.get("role") == "system" for m in self.messages):
@@ -1213,6 +1947,10 @@ class Agent:
                 f"[yellow]{model!r} not listed by the server; closest: {partial}. Using it anyway.[/yellow]"
             )
         self.model = model
+        # persist: the configured model wins over a session's saved model at
+        # the next boot (sessions only record what was used, not what to use)
+        self.config.model = model
+        self.config.save()
         self.console.print(f"[green]Model set to {self.model}[/green]")
 
     # -- diff rendering --------------------------------------------------------
@@ -1224,28 +1962,52 @@ class Agent:
 
     @classmethod
     def _diff_block(cls, diff: str, max_lines: int) -> dict:
+        """Diff rows with per-line numbers for changes: removed lines carry
+        their OLD-file number (-14), added lines the NEW-file number (+8),
+        tracked from @@ hunk headers; new-file bodies number from 1."""
         rows: list = []
         added = removed = hidden = 0
         if not diff or not diff.strip():
             return {"rows": rows, "added": 0, "removed": 0, "hidden": 0}
         new_file = not (diff.lstrip().startswith("---") or "@@" in diff[:2000])
+        old_no = 0
+        new_no = 1 if new_file else 0  # new-file bodies number from 1
         for ln in diff.splitlines():
             if not ln.strip():
+                continue
+            if ln.startswith("@@"):
+                m = re.match(r"@@\s*-(\d+)(?:,\d+)?\s*\+(\d+)(?:,\d+)?", ln)
+                if m:
+                    old_no, new_no = int(m.group(1)), int(m.group(2))
+                else:
+                    old_no = new_no = 1
+                rows.append(Text(" " + ln[:240], "dim"))
                 continue
             if len(rows) >= max_lines:
                 hidden += 1
                 continue
-            row = " " + ln[:240]
-            if ln.startswith(("---", "+++", "@@")) or (new_file and ln.startswith("(")):
-                rows.append(Text(row, "dim"))
+            if ln.startswith(("---", "+++")) or (new_file and ln.startswith("(")):
+                rows.append(Text(" " + ln[:240], "dim"))
             elif not new_file and ln.startswith("-"):
                 removed += 1
-                rows.append(Text(row, "white on red"))
-            elif new_file or ln.startswith("+"):
+                rows.append(Text(f"-{old_no} {ln[1:][:236]}", "white on red"))
+                old_no += 1
+            elif not new_file and ln.startswith("+"):
                 added += 1
-                rows.append(Text(" " + (ln[1:] if not new_file else ln)[:240], "black on green"))
+                rows.append(Text(f"+{new_no} {ln[1:][:236]}", "black on green"))
+                new_no += 1
             else:
-                rows.append(Text(row, "dim"))
+                if new_file:
+                    # new-file bodies have no +/- marker: number each line
+                    # as an addition, using the FULL line (ln[1:] would eat
+                    # the first real character — "Microsoft" → "icrosoft")
+                    added += 1
+                    rows.append(Text(f"+{new_no} {ln[:236]}", "dim"))
+                    new_no += 1
+                else:
+                    rows.append(Text(f" {old_no} {ln[:238]}", "dim"))
+                    old_no += 1
+                    new_no += 1
         return {"rows": rows, "added": added, "removed": removed, "hidden": hidden}
 
     def _print_file_change(self, data: dict) -> None:
@@ -1269,6 +2031,15 @@ class Agent:
             data = None
         if isinstance(data, dict) and str(data.get("diff") or "").strip():
             self._print_file_change(data)
+            return
+        if isinstance(data, dict) and "command" in data and "exit_code" in data:
+            # run_shell result: human description + exit, no raw JSON
+            from .tools.shell import describe_shell
+            self.console.print(
+                f"  ⏺ run_shell — {escape(describe_shell(str(data.get('command') or '')))}"
+                f" · exit [bold]{data.get('exit_code')}[/bold]"
+                + ("[dim] (timed out)[/dim]" if data.get("timed_out") else "")
+            )
             return
         if isinstance(data, dict) and str(data.get("map") or "").strip():
             info = data

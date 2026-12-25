@@ -127,6 +127,32 @@ def _preview(before: str, after: str, rel: str) -> str:
     return _unified_diff(before, after, rel)
 
 
+_BRACED_EXTS = (".cs", ".java", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs",
+                ".kt", ".swift", ".csx")
+
+
+def _deflatten_code(path_ext: str, content: str) -> str:
+    """Models sometimes flatten tool-call content to ONE line (real newlines
+    became spaces). For braced languages, restore line structure with
+    deterministic splits so the file is compilable (not pretty — the verify
+    build checks correctness)."""
+    if path_ext not in _BRACED_EXTS:
+        return content
+    if "\n" in content or len(content) < 200:
+        return content
+    text = content
+    text = text.replace("; ", ";\n")
+    text = text.replace("{ ", "{\n")
+    text = text.replace(" } ", "\n}\n")
+    text = text.replace(" }", "\n}")
+    text = text.replace("} ", "}\n")
+    # class/enum/interface/using/namespace headers start a line
+    for kw in ("public ", "private ", "internal ", "protected ", "using ",
+               "namespace ", "class ", "enum ", "interface ", "readonly "):
+        text = text.replace("\n" + kw, "\n" + kw)
+    return text
+
+
 def write_file(
     workspace: str | Path,
     path: str,
@@ -135,6 +161,7 @@ def write_file(
 ) -> dict:
     """Create or overwrite a file (workspace-jailed)."""
     p = resolve_path(workspace, path)
+    content = _deflatten_code(p.suffix.lower(), content or "")
     existed = p.is_file()
     before = ""
     if existed:
@@ -169,6 +196,34 @@ def edit_file(
     if not p.is_file():
         raise ToolError(f"File not found: {path}")
     before = p.read_text(encoding="utf-8", errors="replace")
+
+    def _rescue(candidate: str) -> str | None:
+        """Small models often emit snippets with LITERAL escape sequences
+        instead of real characters — sometimes single (\\n) and sometimes
+        double (\\\\n). When the exact text is absent, try unescaping (and
+        then unescaping the result); content that matches after that means
+        the intent is clear and the edit is safe with converted text."""
+        if candidate in before:
+            return candidate
+        attempt = candidate
+        for _ in range(2):  # single-, then double-escaped forms
+            if "\\n" in attempt or "\\t" in attempt:
+                attempt = attempt.replace("\\n", "\n").replace("\\t", "\t")
+                if attempt in before:
+                    return attempt
+        return None
+
+    rescue_applied = False
+    fixed = _rescue(old_string)
+    if fixed is not None and fixed != old_string:
+        old_string, rescue_applied = fixed, True
+        if "\\n" in new_string:
+            # keep the double-escape depth consistent: unescape twice, then
+            # one step back so both sides see the same depth
+            twice = new_string.replace("\\n", "\n").replace("\\t", "\t")
+            twice = twice.replace("\\n", "\n").replace("\\t", "\t") \
+                if "\\n" in twice or "\\t" in twice else new_string
+            new_string = twice.replace("\n", "\\n") if fixed.count("\n") != twice.count("\n") else twice
     count = before.count(old_string)
     if count == 0:
         snippet = old_string[:120].replace("\n", "\\n")
@@ -191,6 +246,8 @@ def edit_file(
         "path": rel,
         "occurrences": count,
         "replacements": count if replace_all else 1,
+        **({"rescued": "old_string used literal \\n escapes; matched unescaped"}
+           if rescue_applied else {}),
         "diff": truncate(_preview(before, after, rel), 20_000),
     }
 

@@ -91,7 +91,13 @@ def build_tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="write_file",
-            description="Create a new file or overwrite an existing one with the given content.",
+            description=(
+                "Create a new file or overwrite an existing one. IMPORTANT: keep "
+                "each call's content SMALL — at most ~60 lines per call. Compose "
+                "larger files incrementally: write the first part, then extend "
+                "with edit_file (use the file's last line as old_string). Oversized "
+                "calls get truncated by the transport and fail."
+            ),
             parameters={
                 "type": "object",
                 "properties": {
@@ -107,8 +113,10 @@ def build_tools() -> list[ToolSpec]:
         ToolSpec(
             name="edit_file",
             description=(
-                "Replace an exact snippet in an existing file. old_string must match "
-                "exactly (once), or set replace_all=true."
+                "Replace an exact snippet in an existing file, or APPEND: use the "
+                "file's last line as old_string and the extended text as new_string. "
+                "old_string must match exactly (once), or set replace_all=true. Keep "
+                "each call under ~60 lines."
             ),
             parameters={
                 "type": "object",

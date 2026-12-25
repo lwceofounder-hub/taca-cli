@@ -8,7 +8,7 @@ from pathlib import Path
 
 from .base import ToolError, rel_to_workspace, resolve_path
 
-TEMPLATES = ("python-cli", "fastapi", "node-ts", "rust", "java")
+TEMPLATES = ("python-cli", "fastapi", "node-ts", "rust", "java", "csharp", "csharp-lib", "csharp-xunit")
 
 _PYCLINI = {
     "pyproject.toml": """\
@@ -169,6 +169,103 @@ fn main() {{
     ".gitignore": "/target\n",
 }
 
+_CSHARP = {
+    "%s.csproj": """\
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+  </PropertyGroup>
+
+</Project>
+""",
+    "Program.cs": '''\
+namespace {name};
+
+public static class Program
+{{
+    public static void Main(string[] args)
+    {{
+        Console.WriteLine("Hello, World!");
+    }}
+}}
+''',
+    "README.md": """\
+# {name}
+
+C# .NET 8 console project. Build and test with the dotnet CLI:
+
+```bash
+dotnet build
+dotnet run
+```
+""",
+    ".gitignore": "bin\nobj\n",
+}
+
+_CSHARP_LIB = {
+    "%s.csproj": """\
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+  </PropertyGroup>
+
+</Project>
+""",
+    "README.md": """\
+# {name}
+
+C# .NET 8 class library (domain/application layer). Build: `dotnet build`.
+""",
+    ".gitignore": "bin\nobj\n",
+}
+
+_CSHARP_XUNIT = {
+    "%s.csproj": """\
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.8.0" />
+    <PackageReference Include="xunit" Version="2.6.2" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="2.5.6" />
+  </ItemGroup>
+
+</Project>
+""",
+    "SampleTests.cs": '''\
+namespace {name};
+
+using Xunit;
+
+public class SampleTests
+{{
+    [Fact]
+    public void Placeholder() => Assert.True(true);
+}}
+''',
+    "README.md": """\
+# {name}
+
+xUnit test project. Run: `dotnet test`.
+""",
+    ".gitignore": "bin\nobj\n",
+}
+
 _JAVA = {
     "src/Main.java": '''\
 public class Main {{
@@ -196,6 +293,9 @@ _STEPS = {
     "node-ts": _NODE_TS,
     "rust": _RUST,
     "java": _JAVA,
+    "csharp": _CSHARP,
+    "csharp-lib": _CSHARP_LIB,
+    "csharp-xunit": _CSHARP_XUNIT,
 }
 
 
