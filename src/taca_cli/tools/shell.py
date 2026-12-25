@@ -344,7 +344,9 @@ def run_shell(
     ]
     import glob as _glob
     extra_bins += sorted(_glob.glob(os.path.expanduser("~/.dotnet*") + "/"))
-    extra_bins += sorted(_glob.glob(os.path.expanduser("~/jdk-*") + "/bin/"))
+    import glob as _g2
+    extra_bins += sorted(set(_g2.glob(os.path.expanduser("~/jdk-*") + "/**/bin/", recursive=True)
+                             + _g2.glob(os.path.expanduser("~/jdk-*/bin/"))))
     extra_bins += sorted(_glob.glob(os.path.expanduser("~/*toolchain*") + "/bin/"))
     home_nugget = [
         os.path.expanduser("~/dotnet"),  # some install layouts

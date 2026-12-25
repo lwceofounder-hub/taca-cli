@@ -14,7 +14,7 @@ from .base import ToolError
 from .errors import scan_errors
 from .fs import edit_file, grep_search, list_dir, read_file, write_file
 from .map import project_map
-from .scaffold import TEMPLATES, create_project
+from .scaffold import TEMPLATES, create_project, setup_toolchain
 from .shell import run_shell
 from .web import fetch_url, web_search
 
@@ -133,6 +133,24 @@ def build_tools() -> list[ToolSpec]:
             handler=edit_file,
             destructive=True,
             preview_arg=lambda args: f"edit_file {args.get('path')}",
+        ),
+        ToolSpec(
+            name="setup_toolchain",
+            description=(
+                "Install a MISSING toolchain (today: 'java' — an Adoptium JDK) with the "
+                "correct platform-specific official build: download, extract, expose on "
+                "PATH. Use this INSTEAD of web-searching installer URLs — it always "
+                "downloads the right build for this OS/arch, no HTML/cookies/arch "
+                "guesswork. Workspace toolchains installed by hand stay supported."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "tool": {"type": "string", "enum": ["java"], "description": "Tool to install (default java)."},
+                    "version": {"type": "string", "description": "JDK major version (default 17)."},
+                },
+            },
+            handler=setup_toolchain,
         ),
         ToolSpec(
             name="create_project",

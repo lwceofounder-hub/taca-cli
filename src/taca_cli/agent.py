@@ -145,8 +145,12 @@ def _markdown_file_recovery(text: str) -> list[tuple[str, str]]:
         body = f.group(1)
         if "TODO" in body and len(body) < 160:
             continue  # stub blocks are not work
-        # find a filepath mention BEFORE this fence, closest first
-        look_from = max(0, f.start() - 400)
+        # find a filepath mention BEFORE this fence, but strictly AFTER the
+        # previous fence — a fixed 400-char lookback paired stale paths (a
+        # README fence once grabbed src/Main.java from earlier prose)
+        prev_end = max((f2.end() for f2 in fences if f2.end() < f.start()),
+                       default=0)
+        look_from = max(0, f.start() - 600, prev_end)
         window = text[look_from:f.start()]
         mentions = [(m.start(), m.group(0)) for m in path_re.finditer(window)]
         if not mentions:
@@ -231,8 +235,9 @@ the user — never write build commands into .java files.
   that exclusion — and record it so it survives context compaction.
 - MISSING TOOLCHAIN RULE: if the project requires a toolchain that is not
   installed (javac/java, dotnet, node, go, cargo…), do NOT stop and ask the
-  user. Fix it yourself: use web_search for the official installer page if
-  unsure, then run_shell the download+extract into a $HOME toolchain dir
+  user. Fix it yourself: call the setup_toolchain tool (deterministic, correct
+  official build for this OS/arch — java today), or as fallback web_search
+  the installer page and run_shell it into a $HOME toolchain dir
   (e.g. `curl -L <official-url> -o /tmp/jdk.tgz && mkdir -p ~/jdk-17 && tar
   -xzf /tmp/jdk.tgz -C ~/jdk-17`), verify with the version command, and
   CONTINUE the task — taca auto-exposes $HOME toolchain dirs on PATH.
