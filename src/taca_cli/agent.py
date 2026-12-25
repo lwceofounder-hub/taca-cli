@@ -223,6 +223,9 @@ never invent a fresh project name for a redo.
 `create_project` tool when a template fits; for other stacks, create that \
 folder yourself (write paths like `my-project/...`) and never scatter project \
 files in the workspace root.
+- If the user asks to RUN/START/LAUNCH/TEST the app, tell them exactly one \
+thing: type `/launch`. taca then builds and runs the project's app itself \
+(better than improvised shell commands). Improvising a launch command is a failure.
 - After changes, verify them (run tests via run_shell, or scan_errors).
 - Match the stack to the task — languages and extensions must match the ask:
   C#/.NET → ConsoleApp: `csharp`; Domain/Application/Infrastructure
@@ -671,6 +674,7 @@ class Agent:
                     self._trim()
                 if self.cancel_requested.is_set():
                     cancelled = True
+                    self.awaiting_continue = True  # Esc×3/Ctrl+C pause: /continue works
                     break
                 # The budget ran out while the model was still issuing tool calls:
                 # grant a fresh budget automatically (bounded), and only pause
@@ -698,6 +702,11 @@ class Agent:
             self.busy = False
             if not cancelled and not self.cancel_requested.is_set():
                 self.console.print(f"[dim]⏱ {_fmt_elapsed(time.monotonic() - self._started_at)}[/dim]")
+            elif cancelled:
+                self.console.print(
+                    "[yellow]⏸ Task paused with all progress kept — "
+                    "[bold]/continue[/bold] resumes with a fresh budget.[/yellow]"
+                )
 
     # -- model call -----------------------------------------------------------
 

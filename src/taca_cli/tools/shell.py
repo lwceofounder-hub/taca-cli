@@ -318,6 +318,32 @@ def read_shortcut_note(command: str) -> str | None:
         )
     return None
 
+def toolchain_env() -> dict:
+    """os.environ with PATH extended by $HOME toolchain dirs, so builds and
+    launches work even when the user's terminal PATH lacks the binaries
+    (dotnet installs at ~/.dotnet, JDKs under ~/jdk-*, cargo, etc.). Shared
+    by run_shell and the /launch command."""
+    import glob as _glob
+    env = dict(os.environ)
+    extra_bins = [
+        os.path.expanduser(p) for p in (
+            "~/.local/bin", "~/.cargo/bin", "~/go/bin",
+            "~/bin", "~/node_modules/.bin",
+        )
+    ]
+    extra_bins += sorted(_glob.glob(os.path.expanduser("~/.dotnet*") + "/"))
+    import glob as _g2
+    extra_bins += sorted(set(_g2.glob(os.path.expanduser("~/jdk-*") + "/**/bin/", recursive=True)
+                             + _g2.glob(os.path.expanduser("~/jdk-*/bin/"))))
+    extra_bins += sorted(_glob.glob(os.path.expanduser("~/*toolchain*") + "/bin/"))
+    home_nugget = [
+        os.path.expanduser("~/dotnet"),  # some install layouts
+    ]
+    env["PATH"] = ":".join([p for p in (extra_bins + home_nugget) if os.path.isdir(p)]
+                           + [env.get("PATH", "")])
+    return env
+
+
 def run_shell(
     workspace: str | Path,
     command: str,
@@ -333,26 +359,8 @@ def run_shell(
     timeout = int(timeout or DEFAULT_TIMEOUT)
     timeout = max(1, min(timeout, MAX_TIMEOUT))
     # expose installed toolchains even when the user's terminal PATH lacks
-    # them (dotnet installs at ~/.dotnet without editing PATH): find them via
-    # a PATH shim rather than failing with 127 and hand-written workarounds
-    env = dict(os.environ)
-    extra_bins = [
-        os.path.expanduser(p) for p in (
-            "~/.local/bin", "~/.cargo/bin", "~/go/bin",
-            "~/bin", "~/node_modules/.bin",
-        )
-    ]
-    import glob as _glob
-    extra_bins += sorted(_glob.glob(os.path.expanduser("~/.dotnet*") + "/"))
-    import glob as _g2
-    extra_bins += sorted(set(_g2.glob(os.path.expanduser("~/jdk-*") + "/**/bin/", recursive=True)
-                             + _g2.glob(os.path.expanduser("~/jdk-*/bin/"))))
-    extra_bins += sorted(_glob.glob(os.path.expanduser("~/*toolchain*") + "/bin/"))
-    home_nugget = [
-        os.path.expanduser("~/dotnet"),  # some install layouts
-    ]
-    env["PATH"] = ":".join([p for p in (extra_bins + home_nugget) if os.path.isdir(p)]
-                           + [env.get("PATH", "")])
+    # them — shared PATH shim (see toolchain_env)
+    env = toolchain_env()
     try:
         proc = subprocess.run(
             command,

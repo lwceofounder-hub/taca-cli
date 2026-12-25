@@ -279,6 +279,52 @@ taca-cli; the generic fixes that came out of the same session STAY:
   fence-to-fence markdown recovery pairing, run_shell $HOME-toolchain PATH
   shim, MISSING TOOLCHAIN RULE (web_search wording), num_ctx-32k test update.
 - The CalculatorSwing artifacts (repaired src/Main.java, README) live in the
-  java project itself and are NOT reverted. This Mac still has NO real JDK
-  (the /usr/bin/javac stub exits 1).
+  java project itself and are NOT reverted. A REAL JDK is now installed at
+  `~/jdk-17/jdk-17.0.13+11/Contents/Home/bin/javac` — found via the run_shell
+  PATH shim (the /usr/bin/javac stub still exists and still exits 1).
+
+## 2026-12-26 session — /launch, Esc×3 pause, CPR-junk scrub, tool-crash fixes
+
+1. **/launch** (`tools/launch.py` + `run_launch_cmd` in cli.py): deterministic
+   build+run of the current project — NO model in the loop (models misread
+   "compile and launch for me"). Detects the project by manifest
+   (pom/build.gradle/package.json/Cargo/pyproject/setup.py, loose
+   main/app/run.py, or manifest-less `src/*.java` with a `static void main`
+   class; nested subprojects are picked by newest mtime; subprojects don't
+   misclassify the workspace root — java depth ≤2 check). Builds (maven
+   package / gradle build / npm [install+]build / cargo build --release /
+   dotnet build / javac chunked into bin/ / py_compile), then runs DETACHED
+   (`start_new_session`, log → `~/.taca/launch/<project>.log`, stdin devnull).
+   Sleeps 1.5s and reports "exited immediately + log tail" instead of a lying
+   launch. Wired: `/launch` in INSTANT_SLASH (own parallel thread, safe
+   mid-task/mid-approval), SLASH_COMMANDS + /help, completer, prompt rule
+   ("RUN/START/LAUNCH/TEST → tell the user to type /launch"). Verified live:
+   real JDK compiles the Swing-less java fixture, `java -cp bin Main` runs
+   detached, log captured.
+2. **Esc×3 pauses** the running task (cli.py escape handler, tap-state in
+   `state["esc_taps"]`): Esc×2 clears the field (unchanged), Esc×3 within
+   ~1.0s pauses — denys a pending approval or sets `cancel_requested`; a
+   cancelled task now sets `awaiting_continue` (agent.py run() finally) and
+   prints "⏸ Task paused — /continue resumes", so pause is resumable. Ctrl+C
+   single-press text updated to "pausing…". Status line now advertises
+   "Esc×3 pauses" (busy) and "/launch runs the app" (idle).
+3. **CPR-junk scrub** (cli.py `scrub_leaked_sequences`, wired into
+   `input_buffer.on_text_changed`): full-screen apps CPR-query the terminal
+   every render; under taca's 0.4s `_poke` invalidation the reply tail can
+   race past the waiter and type "24;80R" (user-confirmed) into the prompt
+   box. The scrubber removes a tail matching `N;MR` or SGR-mouse
+   `<a;b;cM` the moment it lands; normal text untouched (tests).
+4. **Tool-crash fixes** (this session's first commit): approval diff-preview
+   is best-effort (was: `write_file(old_string=…)` raised TypeError BEFORE
+   any prompt and killed the task mid-build); tool-shape confusion
+   (write_file+old_string / edit_file+content) intercepted pre-approval with
+   an edit_file/write_file redirect; ONE PROJECT PER TASK tightened
+   (half-built-by-a-dead-task projects get continued, never re-scaffolded).
+
+## Machine note
+
+- A REAL JDK is now installed (`~/jdk-17/jdk-17.0.13+11/…/Home/bin/javac`,
+  found by the PATH shim). This Mac still has NO maven/gradle (plain-javac
+  projects are the supported java path for now; maven/gradle launch paths
+  error with "mvn not found" — install to enable).
 

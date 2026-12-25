@@ -10,6 +10,7 @@ queued and runs afterwards.
 from __future__ import annotations
 
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -52,6 +53,7 @@ SLASH_COMMANDS = {
     "/ask": "require confirmation again",
     "/continue": "resume a paused task (declined action or used turn budget)",
     "/init": "analyze the project and write TACA.md (auto-loads each boot)",
+    "/launch": "build + run the current project's app (detached, log: ~/.taca/launch/)",
     "/compact": "summarize history to reclaim context",
     "/context <8k|16k|32k|64k>": "set the model context window",
     "/turn <n>": "set the per-task tool-turn budget (default 20)",
@@ -66,7 +68,7 @@ SLASH_COMMANDS = {
 WORKER_SLASH = {"/continue", "/compact", "/init", "/model", "/models"}
 # Slash commands that are safe to apply the instant they're typed, even while
 # a task runs or an approval is pending (they don't touch the conversation).
-INSTANT_SLASH = {"/auto", "/ask", "/help", "/tools"}
+INSTANT_SLASH = {"/auto", "/ask", "/help", "/tools", "/launch"}
 
 
 class SlashCompleter(Completer):
@@ -161,6 +163,30 @@ SPKR_FRAMES = ("🔈", "🔉", "🔊", "🔉")
 SPKR_MARKER = "SPKRLOGO"
 
 APPROVAL_CHOICES = ("1. Yes", "2. Yes, don't ask again this session", "3. No")
+
+# Cursor-position reports (ESC[row;colR) race the renderer: full-screen apps
+# re-query the terminal on every redraw, and under taca's constant
+# invalidation the reply tail can slip past the CPR waiter into the vt100
+# parser — typing "24;80R" into the field (user-reported). A fragment like
+# that is ALWAYS junk; scrub it the moment it lands in the input buffer.
+_JUNK_TAILS = (
+    re.compile(r"[0-9]{1,4};[0-9]{1,4}R$"),                 # "24;80R"
+    re.compile(r"<[0-9]{1,4};[0-9]{1,4};[0-9]{1,4}[Mm]$"),  # SGR mouse tail
+)
+
+
+def scrub_leaked_sequences(buffer) -> None:
+    try:
+        text = buffer.document.text
+        if not text:
+            return
+        for pat in _JUNK_TAILS:
+            m = pat.search(text)
+            if m and m.end() == len(text):
+                buffer.text = text[:m.start()] + text[m.end():]
+                return
+    except Exception:
+        pass
 SPINNER_FRAMES = ("⛏️", "⛏️", "⛏️⛏️", "⛏️", "⛏️⛏️", "⛏️", "🪨", "⛏️⛏️", "⛏️", "💎")
 
 
@@ -291,6 +317,33 @@ def run_btw(agent: Agent, config: TacaConfig, question: str, client=None) -> Non
         console.print(f"[red]btw failed: {escape(type(exc).__name__)}: {escape(truncate(str(exc), 200))}[/red]")
 
 
+def run_launch_cmd(agent: Agent, console) -> None:
+    """/launch: build + run the current project's app, entirely without the
+    model (models misread 'compile and launch for me' and improvise; a
+    GUI app would also block any tool-based run forever — here everything
+    logs to ~/.taca/launch/<project>.log and the app runs detached)."""
+    console.print("[cyan]🚀 /launch[/cyan] — locating, building and running "
+                  "the current project…")
+    try:
+        from .tools.launch import launch_project
+        result = launch_project(agent.workspace)
+    except Exception as exc:
+        from .agent import _error_trace
+        _error_trace("/launch crashed: %r" % (exc,))
+        console.print(f"[red]/launch internal error: "
+                      f"{escape(type(exc).__name__)}: {escape(truncate(str(exc), 200))}[/red]")
+        return
+    if result.get("error"):
+        console.print(f"[red]× /launch failed — {escape(truncate(str(result['error']), 700))}[/red]")
+        return
+    console.print(f"[green]✔ [/green][bold]{escape(str(result['project']))}[/bold]"
+                  f"[green] ({escape(str(result['kind']))}) launched — "
+                  f"pid {result['pid']}[/green]")
+    console.print(f"[dim]  app log: {escape(str(result['log']))} — "
+                  f"`tail -f {escape(str(result['log']))}` to watch[/dim]")
+    console.print(f"[dim]  stop it: kill {result['pid']}  (GUI apps open their own window)[/dim]")
+
+
 def run_task_chain(agent: Agent, config: TacaConfig, text: str, console=None) -> bool:
     """Run a task, then everything queued behind it. True => tell caller to exit.
 
@@ -354,7 +407,8 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
         cols = 80
 
     log = {"text": "", "bias": 0}
-    state = {"thread": None, "exit": False, "last_ctrlc": 0.0, "last_esc": 0.0, "fresh": new_session}
+    state = {"thread": None, "exit": False, "last_ctrlc": 0.0, "last_esc": 0.0,
+             "esc_taps": 0, "fresh": new_session}
     app_state = {"mouse_on": True}  # mouse captured: wheel scrolls log, drag copies
 
     class LogSink:
@@ -421,9 +475,9 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
             out = [("class:status-busy", f"⏳ {getattr(agent, '_compacting_label', 'Compacting conversation')}… {elapsed}s")]
         elif is_busy():
             frame = SPINNER_FRAMES[int(time.monotonic() * 10) % len(SPINNER_FRAMES)]
-            out = [("class:status-busy", f"{frame} {agent.working_label()}")]
+            out = [("class:status-busy", f"{frame} {agent.working_label()} · Esc×3 pauses")]
         else:
-            out = [("class:status-idle", f"⏵ idle — model {agent.model} · /help · Esc×2 clears · type freely even while working")]
+            out = [("class:status-idle", f"⏵ idle — model {agent.model} · /help · Esc×2 clears · /launch runs the app")]
         if sel_state.get("hi"):
             out.append(("", "\n"))
             out.append(("class:queued-item", "📋 selection copied to the system clipboard"))
@@ -446,6 +500,9 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
         multiline=False,
         accept_handler=lambda buffer: on_accept(buffer),
     )
+    input_buffer.on_text_changed += scrub_leaked_sequences
+
+    input_buffer.on_text_changed += scrub_leaked_sequences
 
     def on_accept(buffer) -> None:
         user_input = buffer.document.text.strip()
@@ -470,6 +527,20 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
             thread = threading.Thread(
                 target=lambda: run_btw(agent, config, question), daemon=True
             )
+            thread.start()
+            return
+        if cmd == "/launch":
+            # deterministic build+run, independent of the model loop — applies
+            # mid-task / mid-approval too (it never touches the conversation)
+            def _launch():
+                try:
+                    run_launch_cmd(agent, sink_console)
+                except Exception as exc:
+                    from .agent import _error_trace
+                    _error_trace("/launch crashed: %r" % (exc,))
+                    sink_console.print(f"[red]/launch internal error: "
+                                       f"{escape(type(exc).__name__)}[/red]")
+            thread = threading.Thread(target=_launch, daemon=True)
             thread.start()
             return
         if pending is not None:
@@ -607,20 +678,32 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
 
     @kb.add("escape")
     def _(event):
-        # Esc twice quickly resets the prompt box (clears all typed text).
-        # NOT eager: Alt+M shares the escape prefix, so the processor waits
-        # briefly for a continuation before firing a lone Esc here.
+        # Esc×2 clears the prompt box; Esc×3 pauses the running task
+        # (/continue resumes it). NOT eager: Alt+M shares the escape prefix,
+        # so the processor waits briefly for a continuation before firing a
+        # lone Esc here. Window: all taps within ~1.0s of the first.
         now = time.monotonic()
-        if now - state["last_esc"] < 1.0:  # press gap + timeoutlen(0.4); a
-            # true double-tap is two handlers ~0.4s apart — clear if the
-            # actual presses were within ~0.6s of each other
-            state["last_esc"] = 0.0
+        if now - state["last_esc"] >= 1.0:
+            state["last_esc"] = now  # tap 1: arm only
+            state["esc_taps"] = 0
+            return
+        if state.get("esc_taps", 0) == 0:
+            state["esc_taps"] = 1  # tap 2: clear the field, arm the pause tap
             buf = event.current_buffer
             if buf.document.text:
                 buf.reset()
                 app.invalidate()
         else:
-            state["last_esc"] = now
+            state["esc_taps"] = 0  # tap 3: pause
+            state["last_esc"] = 0.0
+            if agent._approval_pending is not None:
+                agent.deny_pending()  # task pauses (declined), /continue resumes
+                sink_console.print("[yellow]⏸ approval denied — /continue resumes the task[/yellow]")
+            elif is_busy():
+                agent.cancel_requested.set()  # pause after the current step
+                sink_console.print("[yellow]⏸ pausing after the current step — /continue resumes the task[/yellow]")
+            else:
+                sink_console.print("[dim]nothing to pause[/dim]")
 
     @kb.add("c-c")
     def _(event):
@@ -634,7 +717,7 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
                 app.exit()
                 return
             state["last_ctrlc"] = now
-            sink_console.print("[dim]canceling after the current step — Ctrl+C again to force-exit[/dim]")
+            sink_console.print("[dim]⏸ pausing after the current step — /continue resumes · Ctrl+C again to force-exit[/dim]")
             return
         state["exit"] = True
         app.exit()
