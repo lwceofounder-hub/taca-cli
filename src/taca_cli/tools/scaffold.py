@@ -298,6 +298,20 @@ _STEPS = {
     "csharp-xunit": _CSHARP_XUNIT,
 }
 
+# Per-template guidance returned to the model on create_project — the Java
+# CalculatorSwing hit (2026-12-25) showed an agent improvising when javac was
+# absent: it pasted the build commands into Main.java and left the entry
+# class unimplemented. The note points it at the supported verify path.
+_TEMPLATE_NOTES: dict[str, str] = {
+    "java": (
+        "Java scaffold ready. VERIFY with scan_errors — it compiles every .java "
+        "source with javac automatically. If javac is missing, STOP and tell the "
+        "user to install a JDK; never write build/run shell commands into .java "
+        "files (commands belong in run_shell or the README). Implement the entry "
+        "class in src/ before finishing."
+    ),
+}
+
 
 def create_project(
     workspace: str | Path,
@@ -345,4 +359,5 @@ def create_project(
         "path": rel_to_workspace(workspace, target),
         "files_created": files,
         "git_initialized": git_initialized,
+        **({"note": _TEMPLATE_NOTES[template]} if template in _TEMPLATE_NOTES else {}),
     }

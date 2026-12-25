@@ -143,3 +143,21 @@ def test_edit_rescue_escaped_newline(tmp_path):
     assert result["occurrences"] == 1
     text = f.read_text(encoding="utf-8")
     assert "int B2;//\nint C;\n" in text
+
+
+def test_write_rejects_shell_commands_as_java_code(tmp_path):
+    with pytest.raises(ToolError, match="shell commands"):
+        fs.write_file(tmp_path, "CalculatorSwing/src/Main.java",
+                      "javac CalculatorSwing/src/Main.java\njava -cp CalculatorSwing/src Main\n")
+
+
+def test_write_real_java_code_still_passes_guard(tmp_path):
+    p = fs.write_file(tmp_path, "src/Main.java",
+                      "public class Main {\n    public static void main(String[] args) {\n        System.out.println(\"java\");\n    }\n}\n")
+    assert p["action"] == "created"
+    assert (tmp_path / "src" / "Main.java").read_text().startswith("public class Main")
+
+
+def test_shell_guard_ignores_readme_and_short_files(tmp_path):
+    fs.write_file(tmp_path, "README.md", "javac -d bin src/Main.java\n")
+    assert (tmp_path / "README.md").is_file()

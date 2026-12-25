@@ -136,6 +136,37 @@ def _preview(before: str, after: str, rel: str) -> str:
 _BRACED_EXTS = (".cs", ".java", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs",
                 ".kt", ".swift", ".csx")
 
+# write_content guard: a model slip the Java CalculatorSwing project exposed
+# (user hit 2026-12-25) — the agent pasted its build/run shell lines INTO
+# Main.java instead of writing source. A short "file" whose every non-empty
+# line starts with a build/run command token is shell, not code.
+_CODE_EXTS = (".java", ".py", ".cs", ".ts", ".tsx", ".js", ".jsx", ".rs",
+              ".go", ".kt", ".c", ".cpp", ".swift", ".rb", ".php")
+_BUILD_TOKENS = {
+    "javac", "java", "mvn", "gradle", "gcc", "cargo", "dotnet", "npm",
+    "node", "python", "python3", "go", "rustc", "clang++", "g++",
+}
+
+
+def _rejects_shell_as_code(path_ext: str, content: str) -> str | None:
+    ext = (path_ext or "").lower()
+    if ext not in _CODE_EXTS:
+        return None
+    lines = [l.strip() for l in (content or "").splitlines() if l.strip()]
+    if not lines or len(lines) > 6:
+        return None
+    for l in lines:
+        first = l.split(None, 1)[0]
+        # shell wrappers (pkg, paths, javac -d bin etc.) still start with the
+        # token; strip leading "./"
+        if first.startswith("./"):
+            first = first[2:]
+        if first not in _BUILD_TOKENS:
+            return None
+    return (f"Content looks like shell commands, not source code. Run them "
+            f"via run_shell (or document them in the README); write the real "
+            f"{ext[1:] or ext} implementation instead.")
+
 
 def _deflatten_code(path_ext: str, content: str) -> str:
     """Models sometimes flatten tool-call content to ONE line (real newlines
@@ -167,6 +198,9 @@ def write_file(
 ) -> dict:
     """Create or overwrite a file (workspace-jailed)."""
     p = resolve_path(workspace, path)
+    shell_guard = _rejects_shell_as_code(p.suffix.lower(), content or "")
+    if shell_guard:
+        raise ToolError(shell_guard)
     content = _deflatten_code(p.suffix.lower(), content or "")
     existed = p.is_file()
     before = ""

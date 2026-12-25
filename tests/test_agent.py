@@ -736,8 +736,8 @@ def test_duplicate_tool_call_is_blocked(tmp_path):
 
 
 def test_token_budget_follows_num_ctx(tmp_path):
-    agent = Agent(TacaConfig(num_ctx=4096), Console(), workspace=tmp_path)
-    small = Agent(TacaConfig(num_ctx=2048), Console(), workspace=tmp_path)
+    agent = Agent(TacaConfig(num_ctx=16384), Console(), workspace=tmp_path)
+    small = Agent(TacaConfig(num_ctx=8192), Console(), workspace=tmp_path)  # above the system-prompt floor
     # structural: budget leaves the tool-schema + headroom overhead out, and
     # history packs at 2.6 chars/token (chars/3 undercounted ~900 tokens
     # around 18k chars — the zone requests began overflowing in)

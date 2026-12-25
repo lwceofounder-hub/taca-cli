@@ -212,7 +212,9 @@ Guidelines:
 `create_project` tool when a template fits; for other stacks, create that \
 folder yourself (write paths like `my-project/...`) and never scatter project \
 files in the workspace root.
-- After changes, verify them (run tests via run_shell, or scan_errors).
+- After changes, verify them (run tests via run_shell, or scan_errors). \
+Java: scan_errors compiles via javac; if javac is missing, stop and tell \
+the user — never write build commands into .java files.
 - Match the stack to the task — languages and extensions must match the ask:
   C#/.NET → ConsoleApp: `csharp`; Domain/Application/Infrastructure
   (class libraries): `csharp-lib`; Tests: `csharp-xunit`; or
@@ -227,6 +229,14 @@ files in the workspace root.
 - Honor the user's constraints strictly: if they exclude specific files or
   actions (e.g. "don't check README/CLAUDE.md"), never open or route around
   that exclusion — and record it so it survives context compaction.
+- MISSING TOOLCHAIN RULE: if the project requires a toolchain that is not
+  installed (javac/java, dotnet, node, go, cargo…), do NOT stop and ask the
+  user. Fix it yourself: use web_search for the official installer page if
+  unsure, then run_shell the download+extract into a $HOME toolchain dir
+  (e.g. `curl -L <official-url> -o /tmp/jdk.tgz && mkdir -p ~/jdk-17 && tar
+  -xzf /tmp/jdk.tgz -C ~/jdk-17`), verify with the version command, and
+  CONTINUE the task — taca auto-exposes $HOME toolchain dirs on PATH.
+  Only ask the user when their credentials / system password are required.
 - For exploring the codebase use map_project / grep_search / read_file
   slices. Do NOT use run_shell (git/cat/ls one-liners) as a shortcut to read
   project structure — run_shell is for builds, tests, and genuine shell work.

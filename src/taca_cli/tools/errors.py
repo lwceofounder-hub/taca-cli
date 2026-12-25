@@ -25,6 +25,7 @@ MAX_DIAGNOSTICS = 500
 
 _PYTHON_EXT = {".py"}
 _TS_EXT = {".ts", ".tsx"}
+_JAVA_EXT = {".java"}
 
 
 @dataclass
@@ -155,6 +156,48 @@ def parse_go_vet(output: str) -> list[Diagnostic]:
     return out
 
 
+def parse_javac(output: str) -> list[Diagnostic]:
+    """Parse javac diagnostics: path:line(:col)?: error|warning: msg, with an
+    optional trailing `[bracket]` note (javac warning tags) kept as code."""
+    out = []
+    for line in output.splitlines():
+        m = re.fullmatch(
+            _FILE_LINE_COL + r": (?P<severity>error|warning): (?P<msg>.*?)"
+            r"(?: \[(?P<code>[^\]]+)\])?",
+            line.strip(),
+        )
+        if m:
+            out.append(_diag(m, "javac", m.group("severity")))
+    return out
+
+
+def _java_home_javac() -> str | None:
+    home = os.environ.get("JAVA_HOME", "")
+    if home:
+        cand = os.path.join(home, "bin", "javac")
+        if os.path.isfile(cand):
+            return cand
+    return None
+
+
+def _javac_usable() -> str | None:
+    """A javac that actually works. macOS keeps an OS stub at /usr/bin/javac
+    that `which` FINDS yet only prints "Unable to locate a Java Runtime" and
+    exits 1 — treating the stub as a toolchain made scan_errors report 0
+    errors on an una-verified project (user hit 2026-12-25). `-version` is
+    the disambiguator: the stub answers like the real thing except exit 0."""
+    cand = shutil.which("javac") or _java_home_javac()
+    if cand is None:
+        return None
+    try:
+        proc = subprocess.run([cand, "-version"], capture_output=True, text=True, timeout=60)
+        if proc.returncode == 0:
+            return cand
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
+
+
 def _diag(m: re.Match, tool: str, severity: str) -> Diagnostic:
     return Diagnostic(
         file=m.group("file"),
@@ -219,6 +262,9 @@ def _find_marker_roots(root: Path) -> dict[str, list[Path]]:
                     bucket = "dotnet"
                 elif child.name == "package.json":
                     bucket = "node"
+                elif child.name in ("pom.xml", "build.gradle", "build.gradle.kts",
+                                    "settings.gradle", "settings.gradle.kts"):
+                    bucket = "java-build"
                 if bucket:
                     markers.setdefault(bucket, []).append(current)
     return markers
@@ -242,6 +288,7 @@ def scan_errors(
 
     py_files = [f for f in files if f.suffix in _PYTHON_EXT]
     ts_files = [f for f in files if f.suffix in _TS_EXT]
+    java_files = [f for f in files if f.suffix in _JAVA_EXT]
     markers = _find_marker_roots(scan_root)
 
     # Python: ruff, then mypy if configured, always syntax-check via compile().
@@ -296,6 +343,43 @@ def scan_errors(
         for marker_dir in go_dirs[:MARKER_LIMIT]:
             diagnostics += parse_go_vet(_run(["go", "vet", "./..."], marker_dir))
         tools_run.append("go vet")
+
+    # Java: javac compile of every .java source (chunks keep ARG_MAX safe).
+    # -sourcepath lets javac also pull in cross-file dependencies; -d goes to
+    # a throwaway dir. Build-tool projects (maven/gradle markers) get their
+    # real tool when installed; javac still catches plain syntax/type errors.
+    # NO toolchain at all → one loud diagnostic telling the agent to surface
+    # the missing JDK instead of improvising (user hit 2026-12-25: an agent
+    # left build commands pasted INTO Main.java).
+    if java_files:
+        javac = _javac_usable()
+        if javac:
+            import tempfile
+            for chunk in _chunked_text_paths(java_files):
+                with tempfile.TemporaryDirectory() as td:
+                    diagnostics += parse_javac(_run(
+                        [javac, "-d", td, "-encoding", "UTF-8",
+                         "-sourcepath", str(scan_root), *chunk], scan_root))
+            tools_run.append("javac")
+        else:
+            diagnostics.append(Diagnostic(
+                file="", line=0, col=1, severity="error", code="javac",
+                message="No Java toolchain found — install a JDK yourself via "
+                        "run_shell (web_search the official JDK tarball, curl into "
+                        "$HOME/jdk-17, extract; taca exposes it on PATH), verify with "
+                        "'javac -version', then build. Do NOT write build/run commands "
+                        "into .java files.",
+                tool="javac",
+            ))
+            tools_run.append("javac")
+        # maven builds when a pom and mvn are both present (offline-ish: -q,
+        # no explicit network plugins beyond defaults; failures parse loose).
+        if (java_dirs := markers.get("java-build")) and shutil.which("mvn"):
+            for marker_dir in java_dirs[:MARKER_LIMIT]:
+                out = _run(["mvn", "-q", "compile"], marker_dir)
+                if "error" in out.lower() or "fail" in out.lower():
+                    diagnostics += parse_generic_lines(out, "mvn-compile")
+                tools_run.append("mvn-compile")
 
     def norm(d: Diagnostic) -> dict:
         data = asdict(d)
