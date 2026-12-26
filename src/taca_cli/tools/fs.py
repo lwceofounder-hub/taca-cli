@@ -46,12 +46,36 @@ def read_file(
     if start > end:
         raise ToolError(f"Invalid range [{start}, {end}]: end_line must be >= start_line.")
     numbered = "\n".join(f"{i:>5} | {lines[i - 1]}" for i in range(start, end + 1))
+    # the 200k cap must not LIE: cut at a line boundary and report the range
+    # actually served, so the summary/log ("lines X–Y of N") stays truthful
+    if len(numbered) > 200_000:
+        cut = numbered[:200_000]
+        nl = cut.rfind("\n")
+        if nl > 0:
+            cut = cut[:nl]
+        try:
+            served_end = int(cut.rsplit("\n", 1)[-1].split("|", 1)[0].strip())
+        except ValueError:
+            served_end = end
+        if served_end < end:
+            numbered = cut
+            end = served_end
+            return {
+                "path": rel_to_workspace(workspace, p),
+                "total_lines": total,
+                "start_line": start,
+                "end_line": end,
+                "truncated": True,
+                "content": numbered,
+                "note": ("content cut at ~200k chars: the range above is what was "
+                         "actually read, not the requested end"),
+            }
     return {
         "path": rel_to_workspace(workspace, p),
         "total_lines": total,
         "start_line": start,
         "end_line": end,
-        "content": truncate(numbered, 200_000),
+        "content": numbered,
     }
 
 

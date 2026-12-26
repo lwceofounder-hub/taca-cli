@@ -20,6 +20,7 @@ from typing import Callable
 
 from openai import APIConnectionError, APIStatusError, APITimeoutError, OpenAI, RateLimitError
 from rich.console import Console
+from rich.markdown import Markdown
 from rich.markup import escape
 from rich.panel import Panel
 from rich.progress import BarColumn, Progress, SpinnerColumn, TextColumn
@@ -441,6 +442,25 @@ class Agent:
 
     # -- status for the prompt toolbar -----------------------------------------
 
+    def _print_markdown(self, text: str) -> None:
+        """Render a finished answer as rich Markdown.
+
+        The log console runs soft_wrap=True (raw streamed text re-wraps at
+        the CURRENT terminal width), but that same mode makes Markdown's
+        list/table machinery CROP long lines at the width instead of
+        wrapping them (live: numbered numbered answers hard-cut mid-word,
+        run-20261227-x). So this prints through a hard-wrapping console
+        sized to the live terminal over the same log sink."""
+        import shutil
+        try:
+            cols = shutil.get_terminal_size().columns
+        except OSError:
+            cols = 80
+        cols = max(40, min(cols, 220))
+        md = Console(file=self.console.file, force_terminal=True,
+                     color_system="256", width=cols)
+        md.print(Markdown(text))
+
     def working_label(self) -> str:
         """Status line for prompt_toolkit's bottom toolbar."""
         pending = self._approval_pending
@@ -720,10 +740,9 @@ class Agent:
                         mark = self._stream_log_mark
                         if mark is not None:
                             self._log_retract(mark)
-                            from rich.markdown import Markdown
                             safe = _strip_leaked_wrapper(text)
                             try:
-                                self.console.print(Markdown(safe))
+                                self._print_markdown(safe)
                             except Exception:
                                 # never lose a finished answer over rendering
                                 self.console.print(safe, markup=False,
@@ -797,14 +816,40 @@ class Agent:
         """Ollama serves models with a small default context (4096 tokens):
         long turns truncate the tool-call exactly at its wrapper and taca sees
         'missing function_calls wrapper' forever. The OpenAI-compat endpoint
-        ignores options, so resize through the native API once per load."""
+        ignores options, so resize through the native API once per load.
+
+        Runs INLINE, not in a background thread: a cold start raced the
+        user's own request — the request triggered a default-ctx load, and
+        the background verify then force-UNLOADED that parallel load
+        mid-request. Every in-flight connection died with APIConnectionError,
+        5 retries, give-up (live: nemotron-bolt-full 12GB, 2026-12-27). The
+        load happens on the request path anyway — owning it here once sends
+        requests to a settled server instead."""
         if getattr(self, "_ctx_ensured", False) or getattr(self, "_ctx_ensuring", False):
             return
+        if type(self.client).__name__ == "FakeClient" or self._is_cloud_url():
+            # tests, and cloud APIs: native Ollama endpoints (/api/chat,
+            # /api/ps) do not exist there and must never be poked — trust
+            # the configured num_ctx instead.
+            self._ctx_effective = self.config.num_ctx
+            self._ctx_ensured = True
+            return
         self._ctx_ensuring = True
-        # run it in the background: the model may need to load, and no point
-        # blocking the task request (the server queues it anyway); tests use
-        # fake servers and must never block here.
-        threading.Thread(target=self._ensure_context_now, daemon=True).start()
+        try:
+            self._ensure_context_now()
+        except Exception as exc:
+            from .debuglog import dlog
+            dlog("agent", "context resize not supported: %r" % (exc,))
+            self._ctx_effective = self.config.num_ctx
+            self._ctx_ensured = True  # non-Ollama servers: don't retry per turn
+        finally:
+            self._ctx_ensuring = False
+
+    def _native_base(self) -> str:
+        base = str(self.config.base_url or "").rstrip("/")
+        if base.endswith("/v1"):
+            base = base[: -len("/v1")]
+        return base
 
     def _native_call(self, base: str, path: str, payload: dict, timeout: int = 600) -> None:
         req = urllib.request.Request(
@@ -814,87 +859,110 @@ class Agent:
         )
         urllib.request.urlopen(req, timeout=timeout).read()
 
-    def _ps_context_length(self, base: str) -> int | None:
-        """The context window the RESIDENT model instance actually serves —
-        /api/ps reports the loaded KV window (the GGUF metadata can say 1M
-        while the resident slot sits at the default 4096)."""
+    def _ps_models(self, base: str) -> "list[dict] | None":
+        """Raw /api/ps listing of the resident model instances. None means
+        the native Ollama API is unreachable (not an Ollama server) — the
+        caller must fall back to trusting config instead of poking further."""
         try:
             data = json.loads(
                 urllib.request.urlopen(urllib.request.Request(base + "/api/ps"), timeout=10).read()
             )
-            for m in data.get("models", []):
-                name = str(m.get("name") or m.get("model") or "")
-                if name.split(":")[0] == self.model.split(":")[0]:
-                    cl = int(m.get("context_length") or 0)
-                    if cl:
-                        return cl
+            return list(data.get("models") or [])
         except Exception:
-            pass
+            return None
+
+    def _ps_context_length(self, base: str) -> int | None:
+        """The context window the RESIDENT model instance actually serves —
+        /api/ps reports the loaded KV window (the GGUF metadata can say 1M
+        while the resident slot sits at the default 4096). None = our model
+        is not resident (which is NOT the same as the server being
+        unreachable — _ps_models already proved the server answers)."""
+        for m in self._ps_models(base) or []:
+            name = str(m.get("name") or m.get("model") or "")
+            if name.split(":")[0] == self.model.split(":")[0]:
+                cl = int(m.get("context_length") or 0)
+                if cl:
+                    return cl
         return None
 
     def _ensure_context_now(self) -> None:
+        """BLOCKING context setup, called once before the first chat request
+        (and after a give-up bounce). See _ensure_context for why."""
         if type(self.client).__name__ == "FakeClient" or self._is_cloud_url():
-            # tests, and cloud APIs: native Ollama endpoints (/api/chat,
-            # /api/ps) do not exist there and must never be poked — trust
-            # the configured num_ctx instead.
             self._ctx_effective = self.config.num_ctx
             self._ctx_ensured = True
             return
-        try:
-            base = self.config.base_url.rstrip("/")
-            if base.endswith("/v1"):
-                base = base[: -len("/v1")]
-            payload = {
-                "model": self.model,
-                "messages": [{"role": "user", "content": "ready"}],
-                "stream": False,
-                "options": {"num_ctx": self.config.num_ctx},
-            }
-            from .debuglog import dlog
-
-            def load_and_verify() -> int | None:
-                self._native_call(base, "/api/chat", payload)
-                # the resize only applies at LOAD time: a resident instance
-                # loaded earlier (by any request that won the race) silently
-                # keeps its old window — llm-server won't re-read options.
-                # Read the truth back from /api/ps instead of trusting.
-                served = self._ps_context_length(base)
-                return served
-
-            served = load_and_verify()
-            if served and served >= self.config.num_ctx:
-                self._ctx_effective = served
-                self._ctx_ensured = True
-                dlog("agent", "server context verified at %d tokens" % served)
-                return
-            if served and served < self.config.num_ctx:
-                # resident instance ignored the resize: unload and force a
-                # cold reload carrying num_ctx, then verify again (bounded)
-                dlog("agent", "server serves %d tokens, want %d — forcing a cold reload"
-                     % (served, self.config.num_ctx))
-                self._native_call(base, "/api/generate",
-                                  {"model": self.model, "keep_alive": 0})
-                time.sleep(2)
-                for _ in range(6):
-                    served = load_and_verify()
-                    if served and served >= self.config.num_ctx:
-                        break
-                    time.sleep(2)
-                self._ctx_effective = served or self.config.num_ctx
-                self._ctx_ensured = True
-                dlog("agent", "context resolved to %d tokens (asked %d)"
-                     % (self._ctx_effective, self.config.num_ctx))
-                return
-            # non-Ollama servers (no /api/ps answer): trust the config, don't
-            # retry per turn
+        from .debuglog import dlog
+        base = self._native_base()
+        if self._ps_models(base) is None:
+            # /api/ps answered nothing — not an Ollama server (llama-server
+            # direct, cloud gateway): no native dance possible, trust config
+            self._ctx_effective = self.config.num_ctx
             self._ctx_ensured = True
-            dlog("agent", "context resize assumed applied (%d tokens)" % self.config.num_ctx)
-        except Exception as exc:
-            from .debuglog import dlog
-            dlog("agent", "context resize not supported: %r" % (exc,))
-            self._ctx_ensured = True  # non-Ollama servers: don't retry per turn
-        finally:
-            self._ctx_ensuring = False
+            dlog("agent", "context: native API unavailable — trusting config (%d tokens)" % self.config.num_ctx)
+            return
+        payload = {
+            "model": self.model,
+            "messages": [{"role": "user", "content": "ready"}],
+            "stream": False,
+            "options": {"num_ctx": self.config.num_ctx},
+        }
+
+        def load_and_verify() -> int | None:
+            self._native_call(base, "/api/chat", payload)
+            # the resize only applies at LOAD time: a resident instance
+            # loaded earlier (by any request that won the race) silently
+            # keeps its old window — llm-server won't re-read options.
+            # Read the truth back from /api/ps instead of trusting.
+            return self._ps_context_length(base)
+
+        served = self._ps_context_length(base)
+        if served is None:
+            # COLD START: the model is not resident. Load it HERE, at the
+            # right window, synchronously — every chat request that follows
+            # then meets a settled instance instead of a loading one (a
+            # loading Ollama holds v1 connections without headers, and the
+            # old racing resize bounced them into APIConnectionError ×5).
+            dlog("agent", "cold start — loading %s (num_ctx %d) before the first request"
+                 % (self.model, self.config.num_ctx))
+            try:
+                self._native_call(base, "/api/chat", payload, timeout=600)
+            except Exception as exc:
+                # the load request failed but may still finish server-side:
+                # verify with ps only; never block the user's request here
+                dlog("agent", "cold-load call failed: %r — proceeding anyway" % (exc,))
+            served = self._ps_context_length(base)
+
+        if served and served >= self.config.num_ctx:
+            self._ctx_effective = served
+            self._ctx_ensured = True
+            dlog("agent", "server context verified at %d tokens (cold %s)"
+                 % (served, "load" if self._ctx_ensuring else "resident"))
+            return
+        if served and served < self.config.num_ctx:
+            # resident instance ignored the resize: unload and force a
+            # cold reload carrying num_ctx, then verify again (bounded)
+            dlog("agent", "server serves %d tokens, want %d — forcing a cold reload"
+                 % (served, self.config.num_ctx))
+            self._native_call(base, "/api/generate",
+                              {"model": self.model, "keep_alive": 0})
+            time.sleep(2)
+            for _ in range(6):
+                served = load_and_verify()
+                if served and served >= self.config.num_ctx:
+                    break
+                time.sleep(2)
+            self._ctx_effective = served or self.config.num_ctx
+            self._ctx_ensured = True
+            dlog("agent", "context resolved to %d tokens (asked %d)"
+                 % (self._ctx_effective, self.config.num_ctx))
+            return
+        # model still not resident (or ps lost the listing): trust the
+        # config, don't retry per turn — the user's request itself loads
+        self._ctx_effective = self.config.num_ctx
+        self._ctx_ensured = True
+        dlog("agent", "context: serving not verified — trusting config (%d tokens)"
+             % self.config.num_ctx)
 
     def _effective_num_ctx(self) -> int:
         """The context window taca can TRUST for budget math: verified from
@@ -1348,6 +1416,7 @@ class Agent:
         self._last_think_chars = 0
         self._stream_log_mark = None  # where this reply's display started
         think_marker = 0
+        think_dots_printed = 0  # live reassurance dots printed inline
         try:
             for event in stream:
                 if self.cancel_requested.is_set():
@@ -1364,10 +1433,16 @@ class Agent:
                     if not quiet and self._last_think_chars - think_marker >= 256:
                         think_marker = self._last_think_chars
                         # live reassurance: the model IS generating, not hung
+                        think_dots_printed += 1
                         self.console.print("[dim]·[/dim]", end="")
                 content = getattr(delta, "content", None)
                 if content:
                     if not parts and not quiet:
+                        if think_dots_printed:
+                            # the dots ran inline; break the line so the answer
+                            # text (and later the ⏺ tool-call line) starts clean
+                            think_dots_printed = 0
+                            self.console.print()
                         self._stream_log_mark = self._log_mark()
                     parts.append(content)
                     if not quiet:
@@ -1408,7 +1483,9 @@ class Agent:
             ]
             return salvaged_text, tool_calls
         text = "".join(parts)
-        if text and not quiet:
+        if (text or think_dots_printed) and not quiet:
+            # end the streamed line — also when a tool-call-only turn printed
+            # dots but no text (otherwise the ⏺ glue-jumps onto the dot run)
             self.console.print()
         tool_calls = [
             {
@@ -2612,7 +2689,9 @@ class Agent:
                 self.console.print(
                     f"  ⏺ [cyan]{escape(str(data.get('path') or ''))}[/cyan]"
                     f"[dim] · lines {data.get('start_line', 1)}–{data.get('end_line', '?')}"
-                    f" of {data.get('total_lines', '?')} — full result went to the model[/dim]"
+                    f" of {data.get('total_lines', '?')}"
+                    + (" · truncated" if data.get("truncated") else "")
+                    + " — full result went to the model[/dim]"
                 )
             else:
                 for ln in content.splitlines():

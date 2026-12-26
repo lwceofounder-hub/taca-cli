@@ -30,7 +30,7 @@ Then follow the **Setup** section below to pull the model.
 
 | Tool | What it does |
 | --- | --- |
-| `read_file` | read a file (optionally a line range) |
+| `read_file` | read a file (optionally a line range); oversized reads are cut at a line boundary and the result reports the exact lines served (`truncated: true`+`end_line`), so the log's `lines X–Y of N` stays truthful |
 | `grep_search` | regex search across files, optional glob filter |
 | `list_dir` | list a directory |
 | `map_project` | compact symbol index of the workspace (signatures only) — the one call that answers "what is this project / where does X live" on big repos |
@@ -184,4 +184,4 @@ While a task runs, a `⣽ working… 00:01:23` footer counts elapsed time live, 
   and the agent never answers with interface-only skeletons: it must run a
   real passing build (`dotnet test`, `npm test`, …) before it may say "done"
 
-**Context management:** taca verifies the context window the server ACTUALLY serves (`/api/ps` — force-reloading with the requested `num_ctx` if a resident instance was loaded smaller) and budgets from that truth. When history passes ~55% of the budget it is compacted automatically into a dense machine ledger (goal, done/next steps, file facts, user constraints) instead of a prose summary — the ledger merges forward across compaction rounds, so project knowledge accumulates. `/compact` runs it on demand; `auto_compact: false` turns it off. Every task prompt carries a senior-engineer completeness contract, and a verified passing build is required before the model may claim a task done.
+**Context management:** cold starts are race-free — when the model isn't resident yet, taca loads it ONCE at the requested `num_ctx` (synchronously, before the first ask) instead of racing the user's own request against a background resize; that race used to bounce every connection with APIConnectionError on big models. taca verifies the context window the server ACTUALLY serves (`/api/ps` — force-reloading with the requested `num_ctx` if a resident instance was loaded smaller) and budgets from that truth. When history passes ~55% of the budget it is compacted automatically into a dense machine ledger (goal, done/next steps, file facts, user constraints) instead of a prose summary — the ledger merges forward across compaction rounds, so project knowledge accumulates. `/compact` runs it on demand; `auto_compact: false` turns it off. Every task prompt carries a senior-engineer completeness contract, and a verified passing build is required before the model may claim a task done.

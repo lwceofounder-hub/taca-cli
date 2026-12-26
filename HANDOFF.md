@@ -74,7 +74,8 @@ Pushed through **8f04c2f**. The following fixes are DONE and suite-verified
    session holds values in memory and re-saves over any manual edit.
 
 Open next steps:
-- commit + push items 1–5 (user yes pending).
+- ~~commit + push items 1–5~~ — DONE (user's explicit yes; see the commit
+  this file rides with / the commit following 364de40).
 - Consider a default `end_line` window for read_file (nemotron walks files
   ~700 lines at a time via repeated `start_line`-only reads).
 - Leftover screen sessions `fs-dbg2` / `fs-final` run the INSTALLED taca

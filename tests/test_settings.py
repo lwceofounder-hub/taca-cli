@@ -4,11 +4,20 @@ API-key ask on cloud base_urls, and the 401 pause behavior."""
 import threading
 from io import StringIO
 
+import pytest
 from rich.console import Console
 
 from taca_cli.agent import Agent
 from taca_cli.cli import _handle_slash
 from taca_cli.config import TacaConfig
+
+
+@pytest.fixture(autouse=True)
+def _isolated_taca_home(tmp_path, monkeypatch):
+    """EVERY test here saves config (set_base_url/set_api_key/set_model/…
+    all persist) — they must never touch the user's real ~/.taca:
+    this fixture once wrote 'my.server:8000' into the live config."""
+    monkeypatch.setenv("TACA_HOME", str(tmp_path / "taca-home"))
 
 
 def _agent(tmp_path, base_url=TacaConfig().base_url, api_key=None):
@@ -238,6 +247,7 @@ def test_auth_rejected_401_pauses_task(tmp_path, monkeypatch):
             "create": staticmethod(_raise)})()})()
     agent.client = _C()
     agent.ensure_system()
+    agent._ensure_context = lambda: None  # inline ensure would hit real Ollama
 
     def worker():
         agent.run("do a thing")
