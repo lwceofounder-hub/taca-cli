@@ -188,6 +188,69 @@ def test_denial_pauses_and_resume_retries(tmp_path, monkeypatch):
     assert agent.awaiting_continue is False
 
 
+def test_auto_outside_workspace_write_asks_and_denies(tmp_path, monkeypatch):
+    """/auto must NEVER silently act outside the workspace: a write outside
+    escalates to the real approval prompt, and a denial pauses the task."""
+    import os
+    from pathlib import Path as _Path
+
+    target = _Path.home() / "taca-ask-test-delete-me-9x1"
+    if target.exists():
+        os.remove(target)  # defensive: stale target from a crashed run
+    decisions = iter(["no"])
+    monkeypatch.setattr(
+        Agent, "_request_approval", lambda self, spec, args: next(decisions))
+
+    agent = Agent(TacaConfig(approval_mode="auto", max_turns=5),
+                  Console(), workspace=tmp_path)
+    agent.client = FakeClient([
+        [FakeEvent(_delta(tool_calls=[
+            _tc(0, call_id="w1", name="run_shell",
+                arguments=json.dumps({"command": f"touch '{target}'"})),
+        ]))],
+        [FakeEvent(_delta(content="cannot touch outside"))],
+    ])
+    agent.ensure_system()
+    agent.run("write outside the folder")
+    tool_msgs = [m for m in agent.messages if m.get("role") == "tool"]
+    payload = json.loads(tool_msgs[0]["content"])
+    assert payload["status"] == "denied"          # escalated, and the denial ran
+    assert "outside the workspace" in payload["summary"]
+    assert not target.exists()                     # auto NEVER wrote it
+    assert agent.awaiting_continue is True
+
+
+def test_auto_outside_workspace_write_approved_runs_once(tmp_path, monkeypatch):
+    import os
+    from pathlib import Path as _Path
+
+    target = _Path.home() / "taca-ask-test-approved-9x1"
+    if target.exists():
+        os.remove(target)
+    try:
+        decisions = iter(["yes"])  # user approves the escalation
+        monkeypatch.setattr(
+            Agent, "_request_approval", lambda self, spec, args: next(decisions))
+        agent = Agent(TacaConfig(approval_mode="auto", max_turns=5),
+                      Console(), workspace=tmp_path)
+        agent.client = FakeClient([
+            [FakeEvent(_delta(tool_calls=[
+                _tc(0, call_id="w2", name="run_shell",
+                    arguments=json.dumps({"command": f"touch '{target}'"})),
+            ]))],
+            [FakeEvent(_delta(content="wrote the outside file"))],
+        ])
+        agent.ensure_system()
+        agent.run("write outside after approval")
+        tool_msgs = [m for m in agent.messages if m.get("role") == "tool"]
+        payload = json.loads(tool_msgs[0]["content"])
+        assert "error" not in payload, payload
+        assert target.exists()  # explicit approval → the command really ran
+    finally:
+        if target.exists():
+            os.remove(target)
+
+
 def test_resolve_approval_answers(tmp_path):
     agent = Agent(TacaConfig(), Console(), workspace=tmp_path)
     cases = {

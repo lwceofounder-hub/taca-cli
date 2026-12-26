@@ -1346,6 +1346,7 @@ class Agent:
             if note:
                 self.console.print("  [yellow]read shortcut redirected to the code tools[/yellow]")
                 return json.dumps({"error": note})
+        auto_done = False  # /auto outside-write escalation handled this call
         if spec.name == "run_shell" and self.approval == "auto":
             # nobody previews commands in auto mode — enforce workspace-only
             # writes (in ask mode the user explicitly approves the preview).
@@ -1353,31 +1354,54 @@ class Agent:
             try:
                 ensure_workdir_only(self.workspace, json.loads(raw_args or "{}").get("command", ""))
             except ToolError as exc:
-                return json.dumps({"error": str(exc)})
+                # The /auto jail stops here: a write that reaches outside the
+                # workspace is NEVER silent — neither auto-executed nor
+                # auto-refused. It escalates to the real approval prompt
+                # every time (user rule: deleting/uninstalling outside the
+                # folder must always ask). "always" grants the command at
+                # hand only; the next outside write asks again.
+                auto_done = True
+                self.console.print(
+                    "  [yellow]writes outside the workspace — asking[/yellow] "
+                    f"[dim]{truncate(str(exc), 160)}[/dim]"
+                )
+                decision = self._request_approval(spec, args)
+                if decision in ("yes", "always"):
+                    result = self._call_handler(spec, args)
+                else:
+                    self.console.print("  [yellow]declined — task paused[/yellow]")
+                    result = {
+                        "status": "denied",
+                        "summary": "The user declined a write outside the workspace."
+                        + (f' User instruction instead: "{self._decline_note}"'
+                           if self._decline_note else ""),
+                    }
+                    self._denied = True
             except Exception:
                 return json.dumps({"error": "Malformed command for run_shell."})
-        if spec.destructive and self.approval == "ask" and not self.trust_session:
-            decision = self._request_approval(spec, args)
-            if decision == "always":
-                self.trust_session = True
-                self.console.print(
-                    "[yellow]Won't ask again this session — [bold]/ask[/bold] resets it.[/yellow]"
-                )
-                result = self._call_handler(spec, args)
-            elif decision == "yes":
-                result = self._call_handler(spec, args)
+        if not auto_done:
+            if spec.destructive and self.approval == "ask" and not self.trust_session:
+                decision = self._request_approval(spec, args)
+                if decision == "always":
+                    self.trust_session = True
+                    self.console.print(
+                        "[yellow]Won't ask again this session — [bold]/ask[/bold] resets it.[/yellow]"
+                    )
+                    result = self._call_handler(spec, args)
+                elif decision == "yes":
+                    result = self._call_handler(spec, args)
+                else:
+                    self.console.print("  [yellow]declined — task paused[/yellow]")
+                    result = {
+                        "status": "denied",
+                        "summary": "The user declined this action." + (
+                            f' User instruction instead: "{self._decline_note}"'
+                            if self._decline_note else ""
+                        ),
+                    }
+                    self._denied = True
             else:
-                self.console.print("  [yellow]declined — task paused[/yellow]")
-                result = {
-                    "status": "denied",
-                    "summary": "The user declined this action." + (
-                        f' User instruction instead: "{self._decline_note}"'
-                        if self._decline_note else ""
-                    ),
-                }
-                self._denied = True
-        else:
-            result = self._call_handler(spec, args)
+                result = self._call_handler(spec, args)
 
         if fn.get("name") == "run_shell" and isinstance(result, dict):
             # only BUILD/TEST-shaped run_shell calls satisfy the verify gate
