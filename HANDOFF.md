@@ -1,7 +1,7 @@
 # taca-cli — session handoff
 
 Write-up of where the project stands right now (saved for resuming work later).
-Last updated: 2026-12-26.
+Last updated: 2026-12-27 (read § "Session resume point" first).
 
 ## What taca-cli is
 
@@ -28,9 +28,59 @@ restores every setting to its defaults.
   nearly every turn as a dim on-screen line).
 - Final answers re-render as rich Markdown: the stream prints raw text; on
   completion taca retracts the streamed copy (`_stream_log_mark` →
-  `truncate_to`) and re-prints through `rich.markdown.Markdown` (tables/code/
-  **bold** render). REPL-only (mark is None in tests). Falls back to plain
-  print if Markdown rendering raises.
+  `truncate_to`) and re-printed through rich Markdown (see below for the
+  crop fix that landed after 8f04c2f). REPL-only (mark is None in tests).
+  Falls back to plain print if Markdown rendering raises.
+
+## Session resume point — 2026-12-27 (after 8f04c2f)
+
+Pushed through **8f04c2f**. The following fixes are DONE and suite-verified
+(166 green) but **uncommitted / unpushed** (awaiting the user's yes):
+
+1. **Reasoning-dot line breaks** — the `·`-every-256-chars progress dots no
+   longer glue onto the next line: `_consume_stream` breaks the line when
+   content first arrives, and again at end-of-turn when a tool-call-only
+   turn printed dots (live nemotron showed `····⏺ grep_search…`).
+2. **Honest read_file ranges** — `tools/fs.py read_file` truncates at a
+   line boundary, sets `end_line` to the served line, returns
+   `truncated: true` + a note; agent summary shows `lines X–Y of N ·
+   truncated` (before: every `start_line`-only read claimed `3000–37095`).
+3. **Cold-start race → APIConnectionError ×5, fixed inline** —
+   `_ensure_context` no longer spawns a background thread. INLINE:
+   `_ensure_context_now` reads `/api/ps`; if unreachable → trust config;
+   if the model is NOT resident → synchronous cold load at num_ctx
+   (native `/api/chat`, timeout 600) BEFORE the user's request; else the
+   old verify/bounce path. Root cause: the background resize raced the
+   user's v1 request, saw a default-ctx resident instance, force-unloaded
+   it mid-request → 5 × APIConnectionError → give-up (live nemotron-bolt
+   12GB). `_native_base()`/`_ps_models()` helpers added; `_ensure_context`
+   still instant for FakeClient/cloud. test_auth_rejected_401 no-ops
+   `_ensure_context` (its `_C` client isn't FakeClient).
+4. **Markdown crop fix ("some texts are not done yet")** — under the log
+   console's `soft_wrap=True`, rich Markdown list/table machinery CROPS
+   long lines at the width (reproduced: cut at col ~105 mid-word). New
+   `Agent._print_markdown(safe)`: hard-wrapping `Console` over the same
+   log sink, width = live `shutil.get_terminal_size()` (clamped 40–220).
+   The finished-answer path calls it (retract first, unchanged).
+5. **TEST-SUITE LEAK into real config — fixed, never again** —
+   tests/test_settings.py cases that save config had no `TACA_HOME`
+   isolation, so pytest wrote the test placeholder
+   `http://my.server:8000/v1` into the user's REAL `~/.taca/config.json`
+   repeatedly. The user was furious and rightly blamed taca/assistant.
+   Now: `_isolated_taca_home` autouse fixture isolates EVERY settings
+   test; full-suite runs are checksum-guarded
+   (`shasum ~/.taca/config.json` before/after — verified UNCHANGED).
+   NEVER edit the user's `~/.taca/config.json` by hand: the running
+   session holds values in memory and re-saves over any manual edit.
+
+Open next steps:
+- commit + push items 1–5 (user yes pending).
+- Consider a default `end_line` window for read_file (nemotron walks files
+  ~700 lines at a time via repeated `start_line`-only reads).
+- Leftover screen sessions `fs-dbg2` / `fs-final` run the INSTALLED taca
+  (`$HOME/.local/bin/taca`) in /tmp/taca-live — not started by the current
+  session owner; kill at will if stale.
+- Live-verify the cold-start load on nemotron when the user re-runs a task.
 
 ## Current state (all verified live against the user's Ollama)
 
