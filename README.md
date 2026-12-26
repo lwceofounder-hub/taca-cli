@@ -141,6 +141,12 @@ REPL commands:
   conversation AND the on-screen log
 - `/init` — analyze the project and write `TACA.md` (auto-loads each boot,
   so future sessions boot already knowing the build commands and structure)
+- `/launch` — deterministic build + detached run of the current project's
+  app (manifest-based; the live log lands in `~/.taca/launch/<project>.log`)
+- `/command <shell>` — run a shell command directly, no model involved
+  (e.g. `/command java -version`), safe to type mid-task
+- `/session <name>` — save the conversation now (with a name → named
+  snapshot; without → overwrites the autosave)
 - `/context <8k|16k|32k|64k>` — set the model context window
 - `/turn <n>` — tool-turn budget per task · `/resume [name]` — resume the
   latest saved session (no name), a named one, or `list` to browse
