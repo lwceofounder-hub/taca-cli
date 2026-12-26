@@ -324,7 +324,63 @@ taca-cli; the generic fixes that came out of the same session STAY:
 ## Machine note
 
 - A REAL JDK is now installed (`~/jdk-17/jdk-17.0.13+11/…/Home/bin/javac`,
-  found by the PATH shim). This Mac still has NO maven/gradle (plain-javac
-  projects are the supported java path for now; maven/gradle launch paths
-  error with "mvn not found" — install to enable).
+  found by the PATH shim). Maven IS present too, in the user's workspace
+  (`./maven3/bin/mvn` relative to the DesignPatternsWithJava workspace — the
+  2026-12-26 live run did `./maven3/bin/mvn -q clean package` exit 0); maven
+  is NOT on the global PATH but taca model runs find it when the model points
+  at `./maven3/bin/mvn`.
+
+## Latest commit-by-commit (resume from 41eb498 → a49d5d7, 2026-12-26)
+
+1. **dfde0ba — /auto outside-workspace ALWAYS asks**: run_shell writes whose
+   targets escape the workspace no longer refuse silently to the model —
+   they escalate to the real approval prompt EVERY time ("always" grants that
+   command only). Toolchain caches (~/.npm, ~/.nuget, Library/Caches, …)
+   stay auto-allowed. CRITICAL fix riding along: the destructive-ask/else
+   block used to OVERWRITE the escalated result with plain execution (even a
+   user DENIAL ran the command!) — the block is now guarded by the
+   escalation flag. Tests: deny-pauses-nothing-written, approve-runs-once.
+2. **41eb498 — harmony/reasoning models (gpt-oss) fixed**: taca's config now
+   runs `gpt-oss-full:latest` (num_ctx 32768, `~/.taca/config.json`). gpt-oss
+   streams the whole reply into `delta.reasoning`/`message.reasoning` with
+   content "" — every attempt looked empty. Now: reasoning deltas tracked
+   (`_last_think_chars`, `_think_capable`, `_consume_stream/_consume_nonstream`),
+   reasoning-only cut streams still raise into the ladder (never salvaged as
+   content); reasoning-only empty turns get the targeted "answer NOW" nudge;
+   no-tools escape uses max_tokens=900 for thinking models (140 otherwise);
+   dim `·` markers show thinking live. Poison evidence was
+   logs/poison-143028.json; repro: trivial non-stream request returns
+   reasoning-only.
+3. **d1a7b4d — session prompt memory** (user rule: "the whole context of each
+   prompt must be remembered; /clear releases it"):
+   - `_absorb_user_constraints`: requirement-style lines from EVERY user
+     prompt kept verbatim (`user_constraints`, ≤12) — pinned at the attention
+     edge every turn via `_ledger_pin` (works BEFORE any ledger exists), and
+     re-embedded into every compaction ledger as `C|user-requirement:` plus
+     the prose fallback ("USER REQUIREMENTS (standing)").
+   - `user_prompts`: every ask verbatim (≤20×4k) → compaction adds `P|user-ask:`
+     digests (half the ledger cap) + fallback lists recent asks.
+   - Both persist in session save/load + named snapshots; /clear wipes them.
+4. **a49d5d7 — refusal guard + suppression**: "I'm sorry, but I can't complete
+   … in a single response" no longer ends a mid-task run (new REFUSAL GUARD
+   in run()'s no-tool branch, ≤3 pushes: "take the NEXT single step, one tool
+   call"). The streamed refusal text is HIDDEN from the display: the log
+   sink (`LogSink.truncate_to`, `sink.log` ref) + agent `_log_mark`/
+   `_log_retract` + `_stream_log_mark` (first content char of each reply,
+   stream and non-stream) roll the log back to the mark and print
+   "(refusal suppressed — continuing step-by-step)". Text stays in the model
+   context.
+5. **/command <shell>** (INSTANT_SLASH, parallel thread like /launch): direct
+   shell escape via run_shell with the toolchain PATH shim (java -version
+   verified live: Temurin 17.0.13). Output + exit code to the log.
+6. **Input-field styling**: `SlashFirstTokenLexer` (subclasses
+   prompt_toolkit.lexers.Lexer — a duck-typed lexer crashes BufferControl
+   with AttributeError: no invalidation_hash) colors the leading slash
+   token orange (#ffa500 bold), rest normal white; repl-style `slash-cmd`.
+   Also `scrub_leaked_sequences`: CPR reply tails ("24;80R", user-confirmed)
+   and SGR mouse tails are scrubbed on_text_changed.
+7. Suite state: 159 tests green (`PYTHONPATH=src .venv/bin/python -m
+   pytest`). Next open ideas: `reasoning_effort: low`/`think:false` for
+   gpt-oss turns if stalls persist; the CPR leak could also be fixed at the
+   source (PT renderer) someday — the scrubber is the pragmatic stopgap.
 
