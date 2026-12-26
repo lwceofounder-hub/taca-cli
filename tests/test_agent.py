@@ -409,6 +409,115 @@ def test_auto_compact_triggers_when_context_heavy(tmp_path):
     assert len(resumed) == 1
 
 
+def test_refusal_guard_continues_step_by_step(tmp_path):
+    """"I'm sorry, but I can't complete the full re-organization in a single
+    response" must not end a mid-task run as a finished answer: the loop
+    pushes the next single step instead (live run 2026-12-26)."""
+    turns = [
+        [FakeEvent(_delta(tool_calls=[
+            _tc(0, call_id="s1", name="write_file",
+                arguments=json.dumps({"path": "a.txt", "content": "x"})),
+        ]))],
+        [FakeEvent(_delta(content="I'm sorry, but I can't complete the full "
+                                "re-organization of the entire project in a "
+                                "single response."))],
+        [FakeEvent(_delta(tool_calls=[
+            _tc(0, call_id="s2", name="write_file",
+                arguments=json.dumps({"path": "b.txt", "content": "y"})),
+        ]))],
+        # the verify gate demands a build pass before finishing
+        [FakeEvent(_delta(content="Ran the build; all green."))],
+        [FakeEvent(_delta(content="Both files moved; step complete."))],
+    ]
+    agent = build_agent(tmp_path, turns)
+    agent.run("reorganize the project")
+    assert not agent.awaiting_continue          # the refusal didn't end the task
+    assert (tmp_path / "b.txt").read_text() == "y"
+    # the step-by-step nudge reached the model before the recovery turn
+    wire3 = agent.client.calls[2]["messages"]
+    assert any("Do NOT apologize or refuse" in str(m.get("content")) for m in wire3)
+
+
+def test_refusal_guard_ignores_first_turn_answers(tmp_path):
+    """A plain ask/answer turn before any tool activity is a legitimate reply
+    — no nudge (the guard only applies mid-task)."""
+    turns = [[FakeEvent(_delta(content="I can't do that without more details."))]]
+    agent = build_agent(tmp_path, turns)
+    agent.run("what do you need?")
+    assert not agent.awaiting_continue
+    assert agent._continuations == 0
+
+
+def test_user_constraints_absorbed_pinned_and_carried(tmp_path):
+    """The user's ask 1 (23 GoF patterns + 'Keep each pattern self-contained,
+    modular, readable, and independently testable') must still bind during
+    ask 2 ('organize the folders') — pinned at the attention edge every turn
+    and re-embedded into every compaction ledger deterministically."""
+    gof = ("Keep each pattern self-contained, modular, readable, and "
+           "independently testable.")
+    agent = build_agent(tmp_path, [
+        [FakeEvent(_delta(content="Patterns implemented."))],
+    ])
+    agent.run("Project Name: DesignPatternsWithJava\n"
+              "Implement all 23 GoF design patterns in Java.\n"
+              + gof + "\nFollow SOLID principles and Clean Architecture.")
+    assert any(gof[:60] in c for c in agent.user_constraints)
+    assert any("SOLID principles" in c for c in agent.user_constraints)
+    # a second ask absorbs nothing new but the constraints persist
+    tasks = agent.client._turns  # nothing pending (turn consumed)
+    agent.run("and then Organize the existing project into three "
+              "main folders: Creational, Structural, and Behavioral.")
+    assert any(gof[:60] in c for c in agent.user_constraints)
+    # the pin carries them at the attention edge of every request
+    pin_idx = agent._append_ledger_pin()
+    pin = agent.messages[pin_idx]["content"]
+    assert "STILL BINDING" in pin and "self-contained" in pin
+    agent._remove_ledger_pin(pin_idx)
+    # compaction folds them in as C| records even when the model ledger omits them
+    agent.client = FakeClient([
+        [FakeEvent(_delta(content="G|build patterns\nX|23 patterns written\nN|organize folders\nK|cap=1600."))],
+    ])
+    agent.compact()
+    ctx = agent.messages[-1]["content"]
+    assert "C|user-requirement:" in ctx
+    assert "self-contained" in ctx
+    assert agent._ledger_pin() is not None
+    # the WHOLE of each prompt is remembered for the session: P| digests ride
+    # the compaction ledger too
+    assert "P|user-ask:" in ctx
+    assert "Organize the existing project" in ctx
+
+
+def test_clear_releases_prompt_memory(tmp_path):
+    gof = "Keep every module self-contained and readable."
+    agent = build_agent(tmp_path, [
+        [FakeEvent(_delta(content="done."))], [FakeEvent(_delta(content="done."))],
+    ])
+    agent.run("Build it.\n" + gof)
+    agent.run("second ask")
+    assert agent.user_constraints and agent.user_prompts
+    agent.clear()
+    assert agent.user_constraints == [] and agent.user_prompts == []
+
+
+def test_constraint_survives_prose_fallback_compaction(tmp_path):
+    gof = "Keep every class under 100 lines and never truncate code."
+    agent = build_agent(tmp_path, [
+        [FakeEvent(_delta(content="started"))],
+    ])
+    agent.run("Build the tool.\n" + gof)
+    # the summarizer can't emit ledger grammar twice → prose fallback
+    agent.client = FakeClient([
+        [FakeEvent(_delta(content="no records here"))],
+        [FakeEvent(_delta(content="still no records"))],
+    ])
+    (tmp_path / "f.txt").write_text("x")
+    agent.compact()
+    handoff = agent.messages[-1]["content"]
+    assert "USER REQUIREMENTS (standing)" in handoff
+    assert "never truncate code" in handoff
+
+
 def test_compact_ledger_replaces_history(tmp_path):
     """compact() resumes from the machine ledger: 2 messages, bounded size."""
     # run()'s own final answer comes first; the second turn is compact()'s

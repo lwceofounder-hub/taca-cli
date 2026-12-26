@@ -282,6 +282,8 @@ def save_session(agent: "Agent") -> None:
             "model": agent.model,
             "paused": bool(agent.awaiting_continue),
             "messages": agent.messages,
+            "user_constraints": list(getattr(agent, "user_constraints", [])),
+            "user_prompts": list(getattr(agent, "user_prompts", [])),
             "queue": [],  # queued input is session-local; never persisted
         }
         session_path(agent.workspace).write_text(
@@ -314,6 +316,8 @@ def save_session_named(agent: "Agent", name: str) -> Path:
         "workspace": str(agent.workspace),
         "model": agent.model,
         "messages": agent.messages,
+        "user_constraints": list(getattr(agent, "user_constraints", [])),
+        "user_prompts": list(getattr(agent, "user_prompts", [])),
         "queue": [],  # session-local
     }
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -348,6 +352,8 @@ def load_session_from_path(agent: "Agent", path) -> int:
             return 0
         agent._queue.clear()  # a resumed session never resurrects queued input
         agent.messages = messages
+        agent.user_constraints = [str(c) for c in (data.get("user_constraints") or [])]
+        agent.user_prompts = [str(p) for p in (data.get("user_prompts") or [])]
         if data.get("paused"):
             agent.awaiting_continue = True  # restore /continue availability at boot
         # the saved model is a record, not an instruction: the configured
@@ -418,6 +424,8 @@ class Agent:
         self._approval_pending: dict | None = None
         self._decline_note: str | None = None
         self._nudge_index: int | None = None
+        self.user_constraints: list[str] = []  # standing requirements from the user's own asks
+        self.user_prompts: list[str] = []     # every user task prompt this session (verbatim-ish)
         self._last_parse_error: str | None = None
         self._ctx_ensured = False
         self._ctx_ensuring = False
@@ -453,6 +461,10 @@ class Agent:
         self._started_at = time.monotonic()
         self.cancel_requested.clear()
         self.messages.append({"role": "user", "content": user_input})
+        self._absorb_user_constraints(user_input)
+        self.user_prompts.append(user_input.strip()[:4000])
+        if len(self.user_prompts) > 20:
+            self.user_prompts.pop(0)
         # appended after EVERY task request: the completeness contract
         self.messages.append({
             "role": "user",
@@ -526,6 +538,35 @@ class Agent:
                             "role": "assistant",
                             "content": _strip_leaked_wrapper(text),
                         })
+                        # REFUSAL GUARD: "I'm sorry, but I can't complete the
+                        # full re-organization … in a single response" style
+                        # give-ups must NOT end the task as a finished answer
+                        # (live run 2026-12-26, DesignPatternsWithJava). Push
+                        # back into step-by-step execution, bounded.
+                        refusish = re.search(
+                            r"(i'?m sorry|i cannot|can'?t complete|can'?t finish"
+                            r"|unable to|not possible to|too large|too much code"
+                            r"|beyond (my|the)|single response|whole project in)",
+                            str(text or ""), re.I)
+                        if (refusish
+                                and getattr(self, "_saw_tool_turn", False)
+                                and self._continuations < 3
+                                and not self.cancel_requested.is_set()):
+                            self._continuations += 1
+                            from .debuglog import dlog
+                            dlog("agent", "refusal guard: give-up prose, pushing one step")
+                            self.console.print(
+                                "[dim]give-up detected — continuing step-by-step[/dim]")
+                            self.messages.append({
+                                "role": "user",
+                                "content": (
+                                    "Do NOT apologize or refuse. Big tasks are done "
+                                    "step-by-step: take the NEXT single concrete step "
+                                    "(one file, one move, one pattern) with exactly one "
+                                    "tool call. Never say you cannot finish — every turn "
+                                    "completes exactly one step until the ask is done."),
+                            })
+                            continue
                         # A turn that ends mid-sentence (e.g. 'now wiring a testable
                         # "') usually means the engine swallowed its tool call — the
                         # chain would idle with the task unfinished. Nudge the model
@@ -1188,6 +1229,34 @@ class Agent:
             del self.messages[self._nudge_index]
         self._nudge_index = None
 
+    # requirement-line vocabulary: standing (multi-turn) instructions
+    _CONSTRAINT_RE = re.compile(
+        r"\b(keep|must|never|always|ensure|do not|don'?t|follow|only|remai[ns]"
+        r"|self-?contained|independently|modular|readable|testable|separation "
+        r"of concerns|clean architecture|solid principles)\b", re.I)
+
+    def _absorb_user_constraints(self, text: str) -> None:
+        """Deterministic requirement persistence. Requirement-style lines from
+        the USER'S OWN prompt are captured verbatim and re-stated at the
+        attention edge every turn (the ledger pin) — and re-embedded into
+        every compaction ledger as C| records, no summarizer deciding their
+        fate. Follow-up tasks like 'organize the folders' keep the original
+        'Keep each pattern self-contained, modular…' constraints binding."""
+        for raw in (text or "").splitlines():
+            line = raw.strip()
+            if not (25 <= len(line) <= 220):
+                continue
+            if line.lower().startswith(("project ", "prompt:", "task:")):
+                continue
+            if not self._CONSTRAINT_RE.search(line):
+                continue
+            key = line.lower()[:80]
+            if any(key == c.lower()[:80] for c in self.user_constraints):
+                continue
+            self.user_constraints.append(line[:220])
+            if len(self.user_constraints) > 12:
+                self.user_constraints.pop(0)
+
     def _consume_stream(self, stream, quiet: bool = False) -> tuple[str, list[dict]]:
         parts: list[str] = []
         fragments: dict[int, dict] = {}
@@ -1829,9 +1898,9 @@ class Agent:
             if repair else ""
         )
         prior_block = (
-            "A PRIOR LEDGER follows. Carry its A| (file facts) and K| "
-            "(decisions) records forward UNCHANGED; refresh X|/E|/N| to the "
-            "current state; add what the new turns learned.\n"
+            "A PRIOR LEDGER follows. Carry its A| (file facts), K| (decisions) "
+            "AND C| (user constraints) records forward UNCHANGED; refresh "
+            "X|/E|/N| to the current state; add what the new turns learned.\n"
             + prior.strip() + "\n\n"
         ) if prior.strip() else ""
         body = prior_block + self._LEDGER_PROMPT + nudge
@@ -1864,6 +1933,13 @@ class Agent:
         facts = [
             "FACTS extracted by taca (deterministic, trustworthy):",
             "ORIGINAL TASK: " + truncate(first_user, 300),
+            "USER REQUIREMENTS (standing): " + (
+                " ; ".join(c[:160] for c in self.user_constraints[-6:])
+                if self.user_constraints else "(none captured)"),
+            "USER ASKS THIS SESSION: " + (
+                " | ".join(p.strip().replace("\n", " ⏎ ")[:100]
+                           for p in self.user_prompts[-5:])
+                if self.user_prompts else "(none)"),
             "TOOL TRAIL (early→late): " + (" → ".join(trail[:14]) if trail else "(none)"),
         ]
         return "\n".join(facts) + "\nHISTORY EXCERPT:\n" + truncate(transcript, 6000)
@@ -1918,7 +1994,28 @@ class Agent:
             )
             return
         cap = max(300, int(getattr(self.config, "compact_ledger_chars", 1600) or 1600))
-        ledger = truncate(ledger, cap).strip()
+        # session memory survives EVERY compaction deterministically — the
+        # summarizer never decides its fate (user: "the whole context of each
+        # prompt must be remembered"): every standing requirement as C|, and
+        # every user ask of the session as a P| digest. /clear releases all.
+        extra: list[str] = []
+        missing = [c for c in self.user_constraints
+                   if c[:60].lower() not in ledger.lower()]
+        for c in missing[-8:]:
+            extra.append("C|user-requirement: " + c[:160])
+        budget = cap // 2 - sum(len(x) + 1 for x in extra)
+        for p in reversed(getattr(self, "user_prompts", [])[-10:]):
+            line = "P|user-ask: " + p.strip().replace("\n", " ⏎ ")[:150]
+            if line[:38].lower() in ledger.lower():
+                continue
+            if len(line) + 1 > budget:
+                break
+            budget -= len(line) + 1
+            extra.append(line)
+        if extra:
+            ledger = truncate(ledger, max(300, cap - sum(len(x) + 1 for x in extra))
+                              ).rstrip("\n") + "\n" + "\n".join(extra)
+        ledger = ledger.strip()
         self.messages = [
             {"role": "system", "content": self.system_prompt()},
             {"role": "user", "content": self._CTX_HEADER + ledger + "\n\nContinue the task."},
@@ -1949,21 +2046,26 @@ class Agent:
         END of each request. Small models lose track of mid-prompt content
         ('lost in the middle'); goal + user constraints + next steps belong
         at the attention edge, not drifting into the middle over turns.
-        Transient: appended per request, removed right after."""
+        The USER'S OWN standing requirements ride the pin from the first
+        turn (no ledger needed yet). Transient: appended per request,
+        removed right after."""
+        pins: list = []
+        reqs = [c[:120] for c in getattr(self, "user_constraints", [])[-6:]]
+        if reqs:
+            pins.append("USER REQUIREMENTS from the original ask (STILL BINDING): "
+                        + " ; ".join(reqs))
         ledger_msg = None
         for m in self.messages:
             if m.get("role") == "user" and "CTX machine-ledger" in str(m.get("content") or ""):
                 ledger_msg = m  # keep the LAST one
-        if ledger_msg is None:
+        if ledger_msg is not None:
+            for ln in str(ledger_msg.get("content") or "").splitlines():
+                tag = ln.strip()[:2]
+                if tag.startswith(("G|", "C|", "N|")):
+                    pins.append(ln.strip())
+        if not pins:
             return None
-        keep: list = []
-        for ln in str(ledger_msg.get("content") or "").splitlines():
-            tag = ln.strip()[:2]
-            if tag.startswith(("G|", "C|", "N|")):
-                keep.append(ln.strip())
-        if not keep:
-            return None
-        return "(standing task state, remember) " + ("; ".join(keep))[:400]
+        return "(standing task state, remember) " + ("; ".join(pins))[:900]
 
     def _append_ledger_pin(self) -> int | None:
         pin = self._ledger_pin()
@@ -2016,6 +2118,8 @@ class Agent:
 
     def clear(self) -> None:
         self.messages.clear()
+        self.user_constraints = []  # a wiped conversation carries no standing asks
+        self.user_prompts = []      # /clear releases the prompt memory too
         self.ensure_system()
         self.awaiting_continue = False
         self._denied = False
