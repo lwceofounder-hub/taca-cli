@@ -477,6 +477,16 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
             log["bias"] = 0
             app.invalidate()
 
+        def truncate_to(self, n: int):
+            """Agent-side log retraction: cut the on-screen history back to a
+            mark (used to suppress refusal/give-up prose the model streamed;
+            it is already in the model context — only the display rolls back)."""
+            if n is None or n > len(log["text"]):
+                return
+            log["text"] = log["text"][:n]
+            sel_state["hi"] = None
+            app.invalidate()
+
         def flush(self):
             pass
 
@@ -484,6 +494,7 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
             return True
 
     sink = LogSink()
+    sink.log = log  # agent-side log retraction (refusal suppression) reads this
     # soft_wrap: rich emits no hard line-wraps, so the log re-wraps live at
     # the CURRENT terminal width — maximizing reflows the history to full
     # width (prompt_toolkit wrap_lines=True does the wrapping per render)

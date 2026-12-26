@@ -555,8 +555,16 @@ class Agent:
                             self._continuations += 1
                             from .debuglog import dlog
                             dlog("agent", "refusal guard: give-up prose, pushing one step")
-                            self.console.print(
-                                "[dim]give-up detected — continuing step-by-step[/dim]")
+                            # suppress the refusal prose from the display (it
+                            # stays in the model context) — user request
+                            mark = getattr(self, "_stream_log_mark", None)
+                            if mark is not None:
+                                self._log_retract(mark)
+                                self.console.print(
+                                    "[dim](refusal suppressed — continuing step-by-step)[/dim]")
+                            else:
+                                self.console.print(
+                                    "[dim]give-up detected — continuing step-by-step[/dim]")
                             self.messages.append({
                                 "role": "user",
                                 "content": (
@@ -887,6 +895,7 @@ class Agent:
                     "function": {"name": name, "arguments": args},
                 })
         if not quiet and text:
+            self._stream_log_mark = self._log_mark()
             self.console.print(text, highlight=False, markup=False, end="", soft_wrap=True)
             self.console.print()
         return text, calls
@@ -1235,6 +1244,25 @@ class Agent:
         r"|self-?contained|independently|modular|readable|testable|separation "
         r"of concerns|clean architecture|solid principles)\b", re.I)
 
+    def _log_mark(self) -> int | None:
+        """Current length of the on-screen agent log (None outside the REPL
+        UI / in tests with a plain console)."""
+        sink = getattr(self.console, "file", None)
+        text_log = getattr(sink, "log", None)
+        if not isinstance(text_log, dict):
+            return None
+        return len(text_log["text"])
+
+    def _log_retract(self, mark: int | None) -> None:
+        """Roll the on-screen log back to a mark (the full text stays in the
+        model context — only the display forgets it)."""
+        sink = getattr(self.console, "file", None)
+        if hasattr(sink, "truncate_to"):
+            try:
+                sink.truncate_to(mark)
+            except Exception:
+                pass
+
     def _absorb_user_constraints(self, text: str) -> None:
         """Deterministic requirement persistence. Requirement-style lines from
         the USER'S OWN prompt are captured verbatim and re-stated at the
@@ -1265,6 +1293,7 @@ class Agent:
         # died on a model that "thought" the entire reply away and returned
         # content:"" — tracked here (marker + nudge + bigger escape budget).
         self._last_think_chars = 0
+        self._stream_log_mark = None  # where this reply's display started
         think_marker = 0
         try:
             for event in stream:
@@ -1285,6 +1314,8 @@ class Agent:
                         self.console.print("[dim]·[/dim]", end="")
                 content = getattr(delta, "content", None)
                 if content:
+                    if not parts and not quiet:
+                        self._stream_log_mark = self._log_mark()
                     parts.append(content)
                     if not quiet:
                         self.console.print(content, highlight=False, markup=False, end="", soft_wrap=True)

@@ -409,6 +409,57 @@ def test_auto_compact_triggers_when_context_heavy(tmp_path):
     assert len(resumed) == 1
 
 
+class _LogSink:
+    """Stand-in for the UI LogSink: captures streamed text, supports the
+    agent-side retraction used to suppress refusal prose."""
+
+    def __init__(self):
+        self.log = {"text": ""}
+
+    def write(self, s):
+        if not s:
+            return
+        self.log["text"] += s
+
+    def flush(self):
+        pass
+
+    def isatty(self):
+        return False
+
+    def truncate_to(self, n):
+        self.log["text"] = self.log["text"][:n]
+
+
+def test_refusal_prose_is_suppressed_from_display(tmp_path):
+    turns = [
+        [FakeEvent(_delta(tool_calls=[
+            _tc(0, call_id="p1", name="write_file",
+                arguments=json.dumps({"path": "a.txt", "content": "x"})),
+        ]))],
+        [FakeEvent(_delta(content="I'm sorry, but I can't complete the full "
+                                "re-organization in a single response."))],
+        [FakeEvent(_delta(tool_calls=[
+            _tc(0, call_id="p2", name="write_file",
+                arguments=json.dumps({"path": "b.txt", "content": "y"})),
+        ]))],
+        [FakeEvent(_delta(content="Ran the build; all green."))],
+        [FakeEvent(_delta(content="Done — both files moved."))],
+    ]
+    agent = build_agent(tmp_path, turns)
+    sink = _LogSink()
+    agent.console = Console(file=sink, force_terminal=False, width=200)
+    agent.run("reorganize")
+    rendered = sink.log["text"]
+    assert "I'm sorry" not in rendered          # refusal prose gone from the log
+    assert "refusal suppressed" in rendered     # replaced by the calm note
+    assert (tmp_path / "b.txt").read_text() == "y"
+    # the full text stayed in the model context (history untouched)
+    assistant_texts = [str(m.get("content")) for m in agent.messages
+                       if m.get("role") == "assistant"]
+    assert any("I'm sorry" in t for t in assistant_texts)
+
+
 def test_refusal_guard_continues_step_by_step(tmp_path):
     """"I'm sorry, but I can't complete the full re-organization in a single
     response" must not end a mid-task run as a finished answer: the loop
