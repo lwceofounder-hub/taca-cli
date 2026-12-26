@@ -826,6 +826,14 @@ class Agent:
         choice = (getattr(resp, "choices", None) or [None])[0]
         msg = getattr(choice, "message", None) if choice else None
         text = (getattr(msg, "content", None) or "")
+        think = getattr(msg, "reasoning", None) or ""
+        self._last_think_chars = len(str(think))
+        if self._last_think_chars:
+            self._think_capable = True
+            if not quiet:
+                from .debuglog import dlog
+                dlog("agent", "non-stream reasoning: %d think chars, %d content chars"
+                     % (self._last_think_chars, len(text)))
         calls: list[dict] = []
         for i, tc in enumerate(getattr(msg, "tool_calls", None) or []):
             fn = getattr(tc, "function", None)
@@ -883,9 +891,16 @@ class Agent:
                 kwargs["tools"] = tools
             elif self._retry_without_tools:
                 # escape replies only need ONE short line of plan — long
-                # no-tools texts made every wall cost minutes (throughput)
-                kwargs["max_tokens"] = 140
-                dlog("agent", "retry attempt %d without tool schemas (max_tokens=140)" % attempt)
+                # no-tools texts made every wall cost minutes (throughput).
+                # Harmony/reasoning models burn completion tokens CHAIN-OF-
+                # THOUGHT first (gpt-oss: 140 tokens never reached a visible
+                # word, every no-tools attempt died empty) — give them real
+                # headroom once we know they think.
+                thinkable = getattr(self, "_think_capable", False) or (
+                    getattr(self, "_last_think_chars", 0) > 0)
+                kwargs["max_tokens"] = 900 if thinkable else 140
+                dlog("agent", "retry attempt %d without tool schemas (max_tokens=%d)"
+                     % (attempt, kwargs["max_tokens"]))
             if self._non_stream:
                 dlog("agent", "attempt %d NON-STREAM (streamed tool calls cut by the server)" % attempt)
             try:
@@ -977,6 +992,13 @@ class Agent:
                     # parse family): make the retry non-identical so the model
                     # re-answers. Give-up keeps its one final clean bounce.
                     from .debuglog import dlog
+                    think_chars = getattr(self, "_last_think_chars", 0)
+                    if think_chars:
+                        dlog("agent", "reasoning-only response: %d think chars, 0 content" % think_chars)
+                        self.console.print(
+                            f"[dim]model streamed {think_chars} chars of reasoning "
+                            "but no visible answer — nudging the final answer out[/dim]"
+                        )
                     dlog("agent", "empty response (attempt %d/%d)" % (attempt, MAX_RETRIES))
                     if not self._non_stream:
                         # streamed tool calls keep dying; the same request
@@ -1137,7 +1159,14 @@ class Agent:
         keep producing nothing)."""
         if self._nudge_index is not None:
             return
-        if getattr(self, "_retry_without_tools", False):
+        if getattr(self, "_last_think_chars", 0) > 0:
+            instruction = (
+                "Your previous reply consisted ONLY of internal reasoning and NO "
+                "visible answer (empty content). That reasoning is done — do NOT "
+                "think in prose again. Reply NOW with the final answer or the "
+                "function call itself, at most ONE short line before it."
+            )
+        elif getattr(self, "_retry_without_tools", False):
             instruction = (
                 "Your previous reply came back EMPTY. Reply with PLAIN TEXT only: "
                 "one short line saying the very next step you will take and which "
@@ -1162,6 +1191,12 @@ class Agent:
     def _consume_stream(self, stream, quiet: bool = False) -> tuple[str, list[dict]]:
         parts: list[str] = []
         fragments: dict[int, dict] = {}
+        # harmony/reasoning models (gpt-oss…) stream their chain-of-thought
+        # into delta.reasoning BEFORE any content: run-20261226-132824.log
+        # died on a model that "thought" the entire reply away and returned
+        # content:"" — tracked here (marker + nudge + bigger escape budget).
+        self._last_think_chars = 0
+        think_marker = 0
         try:
             for event in stream:
                 if self.cancel_requested.is_set():
@@ -1171,6 +1206,14 @@ class Agent:
                 delta = event.choices[0].delta
                 if delta is None:
                     continue
+                think = getattr(delta, "reasoning", None)
+                if think:
+                    self._last_think_chars += len(think)
+                    self._think_capable = True
+                    if not quiet and self._last_think_chars - think_marker >= 256:
+                        think_marker = self._last_think_chars
+                        # live reassurance: the model IS generating, not hung
+                        self.console.print("[dim]·[/dim]", end="")
                 content = getattr(delta, "content", None)
                 if content:
                     parts.append(content)

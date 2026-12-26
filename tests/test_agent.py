@@ -13,6 +13,12 @@ def _delta(content=None, tool_calls=None):
     return SimpleNamespace(content=content, tool_calls=tool_calls)
 
 
+def _think(text):
+    """A reasoning delta (harmony models like gpt-oss stream chain-of-thought
+    into delta.reasoning BEFORE any content — run-20261226-132824.log)."""
+    return SimpleNamespace(content=None, tool_calls=None, reasoning=text)
+
+
 def _tc(index, call_id=None, name=None, arguments=None):
     return SimpleNamespace(index=index, id=call_id, function=SimpleNamespace(name=name, arguments=arguments))
 
@@ -249,6 +255,37 @@ def test_auto_outside_workspace_write_approved_runs_once(tmp_path, monkeypatch):
     finally:
         if target.exists():
             os.remove(target)
+
+
+def test_reasoning_only_turn_nudges_final_answer(tmp_path):
+    """gpt-oss streamed ONLY reasoning (no content) — that is not a silent
+    empty: the retry must carry a thinking-targeted nudge demanding the
+    final answer NOW."""
+    turns = [
+        [FakeEvent(_think("analyzing the parser structure… I should"))],
+        [FakeEvent(_delta(content="The parser is written; next I will run it."))],
+    ]
+    agent = build_agent(tmp_path, turns)
+    agent.run("write the parser")
+    call2 = agent.client.calls[1]
+    wire_texts = [str(m.get("content")) for m in call2["messages"]]
+    assert any("ONLY of internal reasoning" in t for t in wire_texts)
+    assert agent._think_capable is True
+
+
+def test_escape_budget_tracks_thinking_model(tmp_path):
+    """No-tools escape retries cap max_tokens=140 for plain models, but a
+    thinking model needs headroom (140 tokens died inside reasoning only)."""
+    turns = [
+        [FakeEvent(_think("step one…"))],
+        [FakeEvent(_think("step two…"))],
+        [FakeEvent(_delta(content="Plan: verify the scaffold, then report."))],
+    ]
+    agent = build_agent(tmp_path, turns)
+    agent.run("finish the task")
+    escape_call = agent.client.calls[2]
+    assert escape_call.get("max_tokens") == 900
+    assert "tools" not in escape_call  # no-tools escape stays no-tools
 
 
 def test_resolve_approval_answers(tmp_path):
