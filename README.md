@@ -70,6 +70,9 @@ ollama create gpt-oss-full -f ~/Modelfile.gpt-oss
 Point taca at it — in `~/.taca/config.json` set `"model":
 "gpt-oss-full:latest"`, or run `/model gpt-oss-full` inside taca.
 
+The stock 20B model (`gpt-oss:20b`) is the default — `ollama pull gpt-oss:20b`
+is all you need for a first run.
+
 ## Usage
 
 Interactive REPL:
@@ -102,6 +105,7 @@ Configuration lives in `~/.taca/config.json`:
 {
   "model": "gpt-oss-full:latest",
   "base_url": "http://localhost:11434/v1",
+  "api_key": "not-needed",
   "approval_mode": "ask",
   "num_ctx": 32768,
   "max_turns": 20,
@@ -111,11 +115,25 @@ Configuration lives in `~/.taca/config.json`:
 }
 ```
 
+`api_key` defaults to `not-needed` (local Ollama doesn't ask for one) and
+else falls back to the `TACA_API_KEY` environment variable. For cloud models
+set it with `/api <key>` — the saved value is only ever displayed masked.
+
 CLI flags: `--model/-m`, `--base-url`, `--yes` (auto-approve everything), `--max-turns`, `--workspace/-C`.
 
 REPL commands:
 
-- `/model [name]` · `/models` — switch model, list what the server offers
+- `/model [name]` · `/models` — switch model, list what the server offers.
+  On a cloud (non-local) base URL with no API key saved, taca asks for the
+  key right at the prompt; switch still works, with a warning
+- `/base-url <url>` — show or change the API base URL (e.g. point taca at
+  `https://api.openai.com/v1`); no scheme means `http://`
+- `/api <key>` — set the API key used with cloud base URLs (saved to
+  `~/.taca/config.json`, only ever shown masked). An expired key is caught
+  on the first 401/403: the task pauses with a hint to paste a new key and
+  `/continue`
+- `/reset` — reset ALL settings to their defaults (model, base URL, API key,
+  budgets, …)
 - `/auto` · `/ask` — toggle confirmation for destructive actions
 - `/continue` — resume a paused task (after you declined an action with `3. No`)
 - `/unload` — ask Ollama to free the model's RAM right now

@@ -1,13 +1,36 @@
 # taca-cli — session handoff
 
 Write-up of where the project stands right now (saved for resuming work later).
-Last updated: 2026-12-22.
+Last updated: 2026-12-26.
 
 ## What taca-cli is
 
 Claude-Code-style agentic coding CLI (Python), backed by local models through an
-OpenAI-compatible API. Default model `muse-glimmer-1.5:30b-q4_K` via Ollama
+OpenAI-compatible API. Default model `gpt-oss:20b` via Ollama
 (`http://localhost:11434/v1`, actually a llama.cpp `llama-server` behind it).
+Cloud OpenAI-compatible APIs also work: set the base URL with `/base-url <url>`
+and the key with `/api <key>`; on a cloud URL with no usable key, switching
+models with `/model` asks for the key right at the prompt. An expired/invalid
+key surfaces on the first HTTP 401/403: the task pauses with a hint to paste a
+new key (`/api <key>`) and `/continue` (history kept, resumable). `/reset`
+restores every setting to its defaults.
+
+## Readability pass on the agent log (2026-12-26, all verified)
+
+- Tool results no longer print raw JSON: per-shape one-line summaries —
+  `read_file` → `⏺ path · lines X–Y of N — full result went to the model`
+  (short reads still print their numbered lines, no JSON wrapper), `grep_search`
+  → `⏺ N matches in M files (· truncated)`, `list_dir` → `path · N entries` +
+  first six names, tool errors → one red `⏺ error — reason` line (the old fall
+  back dumped `{…}` and collapsed long results to `⏺ 51 lines; }` — the last
+  line of a JSON dump, always `}`).
+- `stripped echoed [TOOL_CALLS] noise` went to the debug log only (it fired on
+  nearly every turn as a dim on-screen line).
+- Final answers re-render as rich Markdown: the stream prints raw text; on
+  completion taca retracts the streamed copy (`_stream_log_mark` →
+  `truncate_to`) and re-prints through `rich.markdown.Markdown` (tables/code/
+  **bold** render). REPL-only (mark is None in tests). Falls back to plain
+  print if Markdown rendering raises.
 
 ## Current state (all verified live against the user's Ollama)
 

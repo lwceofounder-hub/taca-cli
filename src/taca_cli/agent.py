@@ -416,6 +416,7 @@ class Agent:
         self.approval = config.approval_mode
         self.messages: list[dict] = []
         self._api_failed = False
+        self._auth_failed = False
         self._denied = False
         self.trust_session = False  # "don't ask again this session"
         self.awaiting_continue = False
@@ -442,7 +443,10 @@ class Agent:
 
     def working_label(self) -> str:
         """Status line for prompt_toolkit's bottom toolbar."""
-        if self._approval_pending is not None:
+        pending = self._approval_pending
+        if pending is not None and pending.get("kind") == "apikey":
+            return "⏸ paste the API key and press Enter (Enter skips)"
+        if pending is not None:
             return "⏸ awaiting approval — reply 1 / 2 / 3 (or an instruction) and press Enter"
         if self.busy and self._started_at is not None:
             return f"working… {_fmt_elapsed(time.monotonic() - self._started_at)}"
@@ -506,14 +510,26 @@ class Agent:
                             tool_calls = (tool_calls or []) + leaked
                         elif had_echo:
                             # result-echo blocks stripped: the model re-narrated
-                            # earlier results wrapped in [TOOL_CALLS] — noise
-                            self.console.print(
-                                "[dim]stripped echoed [TOOL_CALLS] noise from the reply[/dim]"
-                            )
+                            # earlier results wrapped in [TOOL_CALLS] — noise.
+                            # Debug-log only: this fires on most turns and the
+                            # on-screen note is just spam (the user already saw
+                            # clean output).
+                            from .debuglog import dlog as _dl
+                            _dl("agent",
+                                "stripped echoed [TOOL_CALLS] noise from the reply")
                     except Exception:
                         pass
                     if not tool_calls:
                         if not text:
+                            if getattr(self, "_auth_failed", False):
+                                # auth rejection (401/403): the reason is on
+                                # screen — keep the task and its history so
+                                # /continue retries after the user pastes a
+                                # new key. Generic stream deaths keep the
+                                # legacy cleanup below.
+                                if getattr(self, "_saw_tool_turn", False):
+                                    self.awaiting_continue = True
+                                return
                             # give-up/silence mid-task: the work so far stays in
                             # history — pause (resumable) instead of a silent
                             # death. First-turn silence is transient server
@@ -696,6 +712,22 @@ class Agent:
                                             "step and issue exactly one tool call."),
                             })
                             continue
+                        # finished answer: the stream printed it as raw text —
+                        # roll the on-screen copy back and re-print it as rich
+                        # Markdown (tables/code/spans render instead of pipes/
+                        # asterisks). REPL only: outside it (plain console,
+                        # tests) _stream_log_mark is None and nothing reprints.
+                        mark = self._stream_log_mark
+                        if mark is not None:
+                            self._log_retract(mark)
+                            from rich.markdown import Markdown
+                            safe = _strip_leaked_wrapper(text)
+                            try:
+                                self.console.print(Markdown(safe))
+                            except Exception:
+                                # never lose a finished answer over rendering
+                                self.console.print(safe, markup=False,
+                                                   highlight=False, soft_wrap=True)
                         return
                     self.messages.append({
                         "role": "assistant",
@@ -801,8 +833,12 @@ class Agent:
         return None
 
     def _ensure_context_now(self) -> None:
-        if type(self.client).__name__ == "FakeClient":
-            self._ctx_ensured = True  # tests: never touch a live server
+        if type(self.client).__name__ == "FakeClient" or self._is_cloud_url():
+            # tests, and cloud APIs: native Ollama endpoints (/api/chat,
+            # /api/ps) do not exist there and must never be poked — trust
+            # the configured num_ctx instead.
+            self._ctx_effective = self.config.num_ctx
+            self._ctx_ensured = True
             return
         try:
             base = self.config.base_url.rstrip("/")
@@ -975,6 +1011,23 @@ class Agent:
             except APIStatusError as exc:
                 msg = str(exc)
                 lower = msg.lower()
+                if getattr(exc, "status_code", None) in (401, 403):
+                    # expired/invalid API key: retrying the same key is
+                    # pointless — stop the task, tell the user why, keep it
+                    # resumable (/api <new key> → /continue).
+                    self._clear_nudge()
+                    self._api_failed = True
+                    self._auth_failed = True
+                    from .debuglog import dlog as _dl
+                    _dl("agent", "auth rejected: HTTP %s" % exc.status_code)
+                    self.console.print(
+                        f"[red]API key rejected (HTTP {exc.status_code}) — the "
+                        "saved key is expired, wrong, or has no usable quota.[/red] "
+                        "[yellow]Paste another key with [bold]/api <key>[/bold] "
+                        "(or /reset to clear it), then [bold]/continue[/bold] "
+                        "to resume this task.[/yellow]"
+                    )
+                    return "", []
                 if getattr(exc, "status_code", None) == 500 and (
                     "function_calls" in lower or "wrapper" in lower
                     or "end of json" in lower or "json input" in lower
@@ -1557,7 +1610,7 @@ class Agent:
                 from .debuglog import dlog as _dl
                 _dl("agent", "verified_build satisfied by: %s" % command[:80])
         rendered = json.dumps(result, indent=2, default=str)
-        self._print_tool_output(rendered)
+        self._print_tool_output(rendered, name=name)
         from .debuglog import dlog
         dlog("tool", "executed %s (%d bytes result)" % (name, len(rendered)))
         return truncate(rendered, self.config.tool_result_history_chars)
@@ -1641,7 +1694,11 @@ class Agent:
     def deny_pending(self) -> None:
         pending = self._approval_pending
         if pending is not None:
-            pending["answer"] = "no"
+            if pending.get("kind") == "apikey":
+                pending["key"] = None
+                pending["skipped"] = True
+            else:
+                pending["answer"] = "no"
             pending["event"].set()
 
     def _call_handler(self, spec, args: dict) -> dict:
@@ -2243,7 +2300,13 @@ class Agent:
         try:
             return [m.id for m in self.client.models.list().data]
         except (APIConnectionError, APIStatusError, APITimeoutError) as exc:
-            self.console.print(f"[red]Cannot list models: {truncate(str(exc), 300)}[/red]")
+            self.console.print(
+                "[red]Cannot list models (base_url [cyan]"
+                + escape(str(self.config.base_url))
+                + "[/cyan]): [dim]"
+                + escape(truncate(str(exc), 300))
+                + "[/dim] — switch with [cyan]/base-url <url>[/cyan][/red]"
+            )
             return []
 
     def set_model(self, model: str | None) -> None:
@@ -2257,12 +2320,158 @@ class Agent:
             self.console.print(
                 f"[yellow]{model!r} not listed by the server; closest: {partial}. Using it anyway.[/yellow]"
             )
+        # cloud model on a cloud base_url with no usable key: ask NOW at the
+        # prompt (worker thread blocks on the pending-approval machinery)
+        if self._is_cloud_url() and not self._api_key_usable():
+            key = self._ask_api_key(model)
+            if key:
+                self.config.api_key = key
+                self._rebuild_client()
+                self.console.print(
+                    f"[green]API key ({self._masked_key()}) saved for this model[/green]"
+                )
+            else:
+                self.console.print(
+                    "[yellow]Skipped — without a key cloud calls may be "
+                    "rejected. Set one later with /api <key>.[/yellow]"
+                )
         self.model = model
         # persist: the configured model wins over a session's saved model at
         # the next boot (sessions only record what was used, not what to use)
         self.config.model = model
         self.config.save()
         self.console.print(f"[green]Model set to {self.model}[/green]")
+
+    # -- connection settings (cloud models) -------------------------------------
+
+    def _rebuild_client(self) -> None:
+        """Re-create the OpenAI-compatible client from the current config —
+        used after /url, /api or /reset change base_url or api_key mid-run."""
+        self.client = OpenAI(base_url=self.config.base_url,
+                             api_key=self.config.api_key, timeout=90)
+
+    def _base_url_host(self) -> str:
+        try:
+            from urllib.parse import urlparse
+            return (urlparse(str(self.config.base_url or "")).hostname or "").lower()
+        except ValueError:
+            return ""
+
+    def _is_cloud_url(self) -> bool:
+        """A non-local base_url (api.openai.com, …) needs a real API key.
+        Local model servers (localhost, 127.x, 0.0.0.0, ::1, no host) don't."""
+        host = self._base_url_host()
+        return bool(host) and host not in ("localhost", "0.0.0.0", "::1") \
+            and not host.startswith("127.")
+
+    def _api_key_usable(self) -> bool:
+        key = str(self.config.api_key or "").strip()
+        return bool(key) and key != "not-needed"
+
+    def _masked_key(self) -> str:
+        key = str(self.config.api_key or "").strip()
+        if not key or key == "not-needed":
+            return "(not set)"
+        return (key[:4] + "…" + key[-4:]) if len(key) > 10 else "●" * len(key)
+
+    def _cloud_key_hint(self) -> str:
+        if self._is_cloud_url() and not self._api_key_usable():
+            return ("\n[yellow]This base_url is a cloud API and no API key is "
+                    "saved yet — set one with /api <key>.[/yellow]")
+        return ""
+
+    def set_base_url(self, url: str) -> None:
+        url = (url or "").strip()
+        if not url:
+            self.console.print(
+                f"[cyan]current base_url:[/cyan] {str(self.config.base_url)} · "
+                f"api_key: {self._masked_key()} — change with /url <url> and /api <key>"
+            )
+            return
+        if "://" not in url:
+            url = "http://" + url
+        self.config.base_url = url
+        self._rebuild_client()
+        self.config.save()
+        models = self.list_models()
+        self.console.print(
+            f"[green]base_url set to {escape(str(url))}[/green]"
+            + ("" if models else "\n[yellow]Server didn't answer at the new "
+               "base_url — check the URL (saved anyway).[/yellow]")
+            + self._cloud_key_hint()
+        )
+
+    def set_api_key(self, key: str) -> None:
+        key = (key or "").strip()
+        if not key:
+            self.console.print(
+                f"[yellow]Usage: /api <key> — current key: [cyan]{self._masked_key()}[/cyan][/yellow]"
+            )
+            return
+        self.config.api_key = key
+        self._rebuild_client()
+        self.config.save()
+        self.console.print(
+            f"[green]API key saved ({self._masked_key()}) — kept in "
+            "~/.taca/config.json[/green]"
+        )
+        # honest check right away: an expired/typo'd key should fail HERE,
+        # not 5 minutes into a task (list_models hits the server with it)
+        models = self.list_models()
+        if not models:
+            self.console.print(
+                "[yellow]The server rejected this key or is unreachable — "
+                "if it's expired, paste a new one with /api <key>.[/yellow]"
+            )
+
+    def reset_settings(self) -> None:
+        """Every setting back to default (model, base_url, api_key included);
+        the SAME config object is mutated in place — callers hold references
+        to it (worker thread, watchdog) and must keep seeing the reset."""
+        from dataclasses import fields as dc_fields
+        from .config import TacaConfig
+        defaults = TacaConfig()
+        for f in dc_fields(TacaConfig):
+            setattr(self.config, f.name, getattr(defaults, f.name))
+        self.config.save()
+        self.model = self.config.model
+        self.approval = self.config.approval_mode
+        self._ctx_effective = 0
+        self._ctx_ensured = False
+        self._rebuild_client()
+        self.console.print(
+            "[green]Settings reset to defaults — model [cyan]"
+            f"{self.model}[/cyan] · base_url [cyan]{self.config.base_url}"
+            f"[/cyan] · api_key [cyan]{self._masked_key()}[/cyan][/green]"
+        )
+
+    def _ask_api_key(self, model: str) -> "str | None":
+        """/model on a cloud model with no usable key: block until the user
+        pastes one (or Enter skips). Same worker→UI pending machinery as
+        approvals — the input thread resolves it via resolve_api_key."""
+        pending: dict = {"kind": "apikey", "key": None, "skipped": False}
+        self._approval_pending = pending
+        pending["event"] = threading.Event()
+        self.console.print(
+            "[magenta]?[/magenta] [cyan]%s[/cyan] is a cloud model and no API "
+            "key is saved. Paste the API key and press Enter (it is saved to "
+            "~/.taca/config.json), or press Enter to skip." % model
+        )
+        pending["event"].wait()
+        self._approval_pending = None
+        return pending.get("key") or None
+
+    def resolve_api_key(self, line: str) -> bool:
+        """Main thread: enter a pending API-key prompt. True if resolved."""
+        pending = self._approval_pending
+        if pending is None or pending.get("kind") != "apikey":
+            return False
+        key = (line or "").strip()
+        pending["key"] = key or None
+        pending["skipped"] = not key
+        self._approval_pending = None
+        pending["event"].set()
+        return True
 
     # -- diff rendering --------------------------------------------------------
     # Claude-CLI-style colored diffs: added lines on a green background,
@@ -2335,7 +2544,7 @@ class Agent:
             parts.append(Text(f"  … +{info['hidden']} more lines — full result went to the model", "dim"))
         self.console.print(Group(*parts))
 
-    def _print_tool_output(self, rendered: str) -> None:
+    def _print_tool_output(self, rendered: str, name: str = "") -> None:
         try:
             data = json.loads(rendered)
         except ValueError:
@@ -2365,10 +2574,61 @@ class Agent:
                     for ln in str(info["map"]).splitlines()]
             self.console.print(Group(*rows))
             return
+        if isinstance(data, dict) and "error" in data:
+            # tool failure: the reason, in one red line — never a JSON dump
+            self.console.print(
+                f"  [red]⏺ error[/red] — "
+                f"{escape(truncate(str(data['error']), 200))}"
+            )
+            return
+        if isinstance(data, dict) and "matches" in data:
+            # grep_search — summary at every size; the raw JSON shows nothing
+            # the call line doesn't (and the model often drops the pattern
+            # from the echoed args, so count it here)
+            self.console.print(
+                f"  ⏺ [dim]{data.get('match_count', 0)} matches in "
+                f"{data.get('file_count', 0)} files"
+                + (" · truncated" if data.get("truncated") else "")
+                + " — full result went to the model[/dim]"
+            )
+            return
+        if isinstance(data, dict) and "entries" in data:
+            # list_dir — summary + first entries, at every size
+            entries = data.get("entries") or []
+            shown = ", ".join(str(e).rstrip("/") for e in entries[:6])
+            self.console.print(
+                f"  ⏺ [cyan]{escape(str(data.get('path') or '.'))}[/cyan]"
+                f"[dim] · {len(entries)} entries"
+                + ("[dim] · truncated[/dim]" if data.get("truncated") else "")
+                + f"[/dim]\n      [dim]{escape(truncate(shown, 200))}[/dim]"
+            )
+            return
+        if (isinstance(data, dict) and "content" in data
+                and "total_lines" in data):
+            # read_file — short result: the raw numbered lines, dimmed, no
+            # JSON wrapper; long result: one summary line
+            content = str(data.get("content") or "")
+            if len(content) > 460:
+                self.console.print(
+                    f"  ⏺ [cyan]{escape(str(data.get('path') or ''))}[/cyan]"
+                    f"[dim] · lines {data.get('start_line', 1)}–{data.get('end_line', '?')}"
+                    f" of {data.get('total_lines', '?')} — full result went to the model[/dim]"
+                )
+            else:
+                for ln in content.splitlines():
+                    self.console.print(f"  [dim]{escape(ln[:240])}[/dim]")
+            return
         lines = rendered.splitlines()
         if len(rendered) > 600:
-            last = lines[-1][:180] if lines else ""
-            self.console.print(f"  [dim]⏺ {len(lines)} lines; {escape(last)}[/dim]")
+            # long unknown-shape result: first meaningful line instead of the
+            # old "N lines; }" tail (the last line of a JSON dump is just })
+            gist = next((ln for ln in lines
+                         if ln.strip() not in ("{", "[", "]", "}", "],")),
+                        "")
+            self.console.print(
+                f"  [dim]⏺ {len(lines)} lines — [dim]"
+                f"{escape(truncate(gist.strip(), 160)) or 'full result went to the model'}[/dim]"
+            )
         else:
             for line in lines:
                 self.console.print(f"  [dim]{escape(line[:240])}[/dim]")

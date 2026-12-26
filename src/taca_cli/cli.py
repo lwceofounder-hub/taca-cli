@@ -50,6 +50,9 @@ SLASH_COMMANDS = {
     "/btw <question>": "ask a side question; answer stays out of the task's context",
     "/model <name>": "show or switch the model",
     "/models": "list models from the server",
+    "/base-url <url>": "show or change the API base URL (cloud models)",
+    "/api <key>": "set the API key for cloud base URLs (saved to config)",
+    "/reset": "reset ALL settings to defaults (model, base URL, API key, …)",
     "/auto": "enable auto-approval of destructive actions",
     "/ask": "require confirmation again",
     "/continue": "resume a paused task (declined action or used turn budget)",
@@ -70,7 +73,8 @@ SLASH_COMMANDS = {
 WORKER_SLASH = {"/continue", "/compact", "/init", "/model", "/models"}
 # Slash commands that are safe to apply the instant they're typed, even while
 # a task runs or an approval is pending (they don't touch the conversation).
-INSTANT_SLASH = {"/auto", "/ask", "/help", "/tools", "/launch", "/command"}
+INSTANT_SLASH = {"/auto", "/ask", "/help", "/tools", "/launch", "/command",
+                 "/base-url", "/api", "/reset"}
 
 
 class SlashCompleter(Completer):
@@ -518,6 +522,11 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
 
     def status_control_text():
         pending = agent._approval_pending
+        if pending is not None and pending.get("kind") == "apikey":
+            # API-key ask (cloud model /model): free text entry, no menu
+            return [("class:approval-hint",
+                     "⏸ paste the API key and press Enter — saved to "
+                     "~/.taca/config.json (Enter alone skips)\n")]
         if pending is not None:
             out = [("class:approval-hint",
                     "⏸ awaiting approval — ↑/↓ switch · Enter confirms (default Yes) · or type an instruction\n")]
@@ -618,6 +627,13 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
             thread.start()
             return
         if pending is not None:
+            if pending.get("kind") == "apikey":
+                agent.resolve_api_key(user_input)
+                if user_input:
+                    sink_console.print("[green]👉 API key saved[/green]")
+                else:
+                    sink_console.print("[green]👉 skipped — no key entered[/green]")
+                return
             if cmd in INSTANT_SLASH:
                 # e.g. /auto during a pending approval must flip the mode,
                 # not be treated as the denial instruction.
@@ -690,8 +706,14 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
             buffer.apply_completion(comp.current_completion)
         buffer.validate_and_handle()
 
-    @kb.add("up", filter=Condition(lambda: agent._approval_pending is not None))
-    @kb.add("down", filter=Condition(lambda: agent._approval_pending is not None))
+    def _approval_menu_open() -> bool:
+        # the ↑/↓ menu is for APPROVALS only; an API-key ask keeps the
+        # arrows for caret moves in the input field
+        p = agent._approval_pending
+        return p is not None and p.get("kind") != "apikey"
+
+    @kb.add("up", filter=Condition(_approval_menu_open))
+    @kb.add("down", filter=Condition(_approval_menu_open))
     def _(event):
         # switch the highlighted option only — the input field stays untouched
         direction = 1 if event.key_sequence[-1].key == "down" else -1
@@ -1447,6 +1469,12 @@ def _handle_slash(agent: Agent, config: TacaConfig, line: str, console=None) -> 
     elif command == "/auto":
         agent.approval = "auto"
         console.print("[yellow]Auto-approval ON — destructive actions run without confirmation.[/yellow]")
+    elif command == "/base-url":
+        agent.set_base_url(argument)
+    elif command == "/api":
+        agent.set_api_key(argument)
+    elif command == "/reset":
+        agent.reset_settings()
     elif command == "/ask":
         agent.approval = "ask"
         agent.trust_session = False
