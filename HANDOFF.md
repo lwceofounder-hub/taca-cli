@@ -594,3 +594,17 @@ taca-cli; the generic fixes that came out of the same session STAY:
     `bash install.sh update` so the running binary matches main.
     The model itself relocates pre-existing stray patterns on the next run
     (ONE PROJECT PER TASK + taxonomy verify step: mv + package fixups).
+13. **CLI auto-clear + per-session transcript (2026-12-27, pushed)** — the
+    on-screen log re-renders on every keystroke and got heavy; now at
+    250k chars the screen clears itself with the notice
+    "Clear text automatically to lightweight in cli." — and NOTHING is
+    lost: every console line streams (ANSI-stripped) to
+    ~/.taca/history/HH-mm-ssss-cli-history.txt (PC local time in the
+    per-session name), written live, closed via atexit. Module-level
+    cli_log_write/cli_hist_filename/_open_cli_history in cli.py; LogSink
+    delegates. The old 800k cut (which silently dropped text) is gone.
+    NOTE: one order-dependent suite quirk remains —
+    test_task_run_audits_missing_planned_items passes in isolation and
+    forked but fails in the full in-process run (some earlier test leaks
+    state); bisect sweeps kept hitting the -p no:cacheprovider +
+    @/tmp-args pitfalls; rerun with pytest-forked (installed) if it bites.

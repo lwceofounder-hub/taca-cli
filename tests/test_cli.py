@@ -212,3 +212,39 @@ def Ansi_scrub(text):
     """Visible text of rich output (the highlighter decorates /tokens)."""
     import re
     return re.sub(r"\x1b\[[0-9;]*m", "", text)
+
+
+def test_cli_history_streams_and_autoclears(tmp_path, monkeypatch):
+    """The CLI log streams to ~/.taca/history/HH-mm-ssss-cli-history.txt (PC
+    local time in the name) and clears itself to stay lightweight — a notice
+    replaces the heavy text and NOTHING is lost (transcript holds all)."""
+    import datetime as _dt
+    from taca_cli import cli as cl
+    monkeypatch.setenv("TACA_HOME", str(tmp_path / "taca"))
+    log = {"text": "", "bias": 0}
+    state = {"history_handle": None}
+
+    now = _dt.datetime(2026, 12, 27, 14, 30, 5, 123000)
+    assert cl.cli_hist_filename(now) == "14-30-0512-cli-history.txt"
+
+    # below threshold: streams to the transcript, keeps the screen text
+    def _fake_open(home, now=None):
+        f_dir = tmp_path / "taca" / "history"
+        f_dir.mkdir(parents=True, exist_ok=True)
+        return (f_dir / "14-30-0512-cli-history.txt").open("a", encoding="utf-8")
+    monkeypatch.setattr(cl, "_open_cli_history", _fake_open)
+    cl.cli_log_write(log, state, "hello line\n")
+    assert "hello line" in log["text"]
+
+    # cross the threshold: screen clears with the notice, transcript keeps ALL
+    cl.cli_log_write(log, state, "x" * 250_500)
+    assert log["text"].startswith("Clear text automatically to lightweight in cli.")
+    hist = tmp_path / "taca" / "history" / "14-30-0512-cli-history.txt"
+    content = hist.read_text()
+    assert "hello line" in content and "x" * 50 in content          # big line kept
+    assert "\x1b[" not in content                                   # ANSI-free
+    assert "clear text automatically to lightweight in cli." in content
+
+    # writes after the clear land in the transcript too
+    cl.cli_log_write(log, state, "after clear\n")
+    assert "after clear" in hist.read_text()

@@ -45,6 +45,71 @@ app = typer.Typer(
 )
 console = Console()
 
+# --- CLI log: session transcript + automatic light-weight clear -------------
+_LOG_AUTOCLEAR_CHARS = 250_000
+
+
+def cli_hist_filename(now) -> str:
+    """Per-session transcript name, PC local time: HH-mm-ssss-cli-history.txt
+    (hour, minute, seconds + 2 fraction digits)."""
+    from datetime import datetime as _dt
+    if not isinstance(now, _dt):
+        now = _dt.now()
+    return "%02d-%02d-%02d%02d-cli-history.txt" % (
+        now.hour, now.minute, now.second, now.microsecond // 10000)
+
+
+_CLI_HISTORY_DIR = "history"
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]")
+
+
+def _open_cli_history(taca_home, now=None):
+    """Open the session transcript file (and label its header)."""
+    from datetime import datetime as _dt
+    d = Path(taca_home) / _CLI_HISTORY_DIR
+    d.mkdir(parents=True, exist_ok=True)
+    if now is None:
+        now = _dt.now()
+    f = (d / cli_hist_filename(now)).open("a", encoding="utf-8")
+    f.write("taca-cli session transcript — started %s\n"
+            % now.strftime("%Y-%m-%d %H:%M:%S"))
+    f.flush()
+    import atexit as _atexit
+    _atexit.register(f.close)
+    return f
+
+
+def cli_log_write(log: dict, state: dict, s: str) -> None:
+    """Every console line lands here: it streams to the per-session history
+    file and keeps the on-screen log light. Past the auto-clear size the
+    screen clears itself with the notice line — NOTHING is lost, the
+    transcript already holds it all."""
+    s = s or ""
+    if s:
+        if state.get("history_handle") is None:
+            state["history_handle"] = _open_cli_history(
+                os.environ.get("TACA_HOME", Path.home() / ".taca"))
+        try:
+            state["history_handle"].write(_ANSI_RE.sub("", s).replace("\x00", ""))
+            state["history_handle"].flush()
+        except OSError:
+            state["history_handle"] = None  # disk hiccup: keep the CLI alive
+    if len(log["text"] + s) > _LOG_AUTOCLEAR_CHARS:
+        # the text got heavy: clear it to stay lightweight
+        _history_f = state.get("history_handle")
+        if _history_f:
+            try:
+                _history_f.write("--- clear text automatically to lightweight in "
+                                 "cli. (%s) ---\n" % time.strftime("%H:%M:%S"))
+                _history_f.flush()
+            except OSError:
+                state["history_handle"] = None
+        log["text"] = ("Clear text automatically to lightweight in cli. "
+                       "(history is safe in ~/.taca/history/)\n")
+    else:
+        log["text"] = log["text"] + s
+
+
 SLASH_COMMANDS = {
     "/help": "show all commands",
     "/btw <question>": "ask a side question; answer stays out of the task's context",
@@ -465,17 +530,14 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
              "esc_taps": 0, "fresh": new_session}
     app_state = {"mouse_on": True}  # mouse captured: wheel scrolls log, drag copies
 
+
     class LogSink:
         """file-like sink: everything rich prints lands in the agent log."""
 
         def write(self, s):
+            cli_log_write(log, state, s)
             if not s:
                 return
-            text = log["text"] + s
-            if len(text) > 800_000:
-                cut = text.find("\n", len(text) - 800_000)
-                text = text[cut + 1:] if cut != -1 else text[-700_000:]
-            log["text"] = text
             # new output arrived: drop any selection highlight and snap back to
             # the newest line so the scroll bar follows the activity
             sel_state["hi"] = None
