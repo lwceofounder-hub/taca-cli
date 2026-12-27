@@ -110,6 +110,53 @@ def cli_log_write(log: dict, state: dict, s: str) -> None:
         log["text"] = log["text"] + s
 
 
+# --- prompt-stack recall (↑/↓ rewrite the prompt field) ---------------------
+_PROMPT_STACK = []          # submitted prompts, newest last
+
+
+def push_prompt_stack(text: str) -> None:
+    """Record a submitted prompt in the recall stack (newest last); an exact
+    repeat adds nothing."""
+    t = (text or "").strip()
+    if not t:
+        return
+    if _PROMPT_STACK and _PROMPT_STACK[-1] == t:
+        return
+    _PROMPT_STACK.append(t)
+    if len(_PROMPT_STACK) > 200:
+        _PROMPT_STACK.pop(0)
+
+
+def prompt_stack_nav(buffer, key: str, nav: dict) -> None:
+    """↑ walks back through the stack (caret jumps to the end of what it
+    recalls), ↓ forward; past the newest entry the field returns to the
+    draft it held before navigating. Empty stack: arrows keep their
+    default caret behavior."""
+    if not _PROMPT_STACK:
+        return
+    idx = nav.get("idx")
+    if key == "up":
+        if idx is None:
+            nav["draft"] = buffer.text
+            idx = len(_PROMPT_STACK)
+        if idx <= 0:
+            return                    # already showing the oldest — stay
+        idx -= 1
+        nav["idx"] = idx
+        buffer.text = _PROMPT_STACK[idx]
+    else:  # down
+        if idx is None:
+            return                    # not navigating — leave the draft
+        idx += 1
+        if idx >= len(_PROMPT_STACK):
+            nav["idx"] = None         # past the newest — back to the draft
+            buffer.text = nav.get("draft", buffer.text)
+        else:
+            nav["idx"] = idx
+            buffer.text = _PROMPT_STACK[idx]
+    buffer.cursor_position = len(buffer.text)
+
+
 SLASH_COMMANDS = {
     "/help": "show all commands",
     "/btw <question>": "ask a side question; answer stays out of the task's context",
@@ -529,6 +576,7 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
     state = {"thread": None, "exit": False, "last_ctrlc": 0.0, "last_esc": 0.0,
              "esc_taps": 0, "fresh": new_session}
     app_state = {"mouse_on": True}  # mouse captured: wheel scrolls log, drag copies
+    stack_nav_state = {"idx": None, "draft": ""}  # ↑/↓ prompt recall state
 
 
     class LogSink:
@@ -639,6 +687,7 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
     def on_accept(buffer) -> None:
         user_input = buffer.document.text.strip()
         buffer.reset()
+        push_prompt_stack(user_input)
         pending = agent._approval_pending
         if not user_input and pending is None:
             return
@@ -787,6 +836,13 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
         else:
             idx = min(len(APPROVAL_CHOICES) - 1, current + 1) if direction > 0 else max(0, current - 1)
         pending["sel"] = idx
+
+    @kb.add("up", filter=Condition(lambda: not _approval_menu_open()))
+    @kb.add("down", filter=Condition(lambda: not _approval_menu_open()))
+    def _(event):
+        # rewrite the prompt from the recall stack: ↑ previous submissions,
+        # ↓ forward, past-newest returns the draft the field held
+        prompt_stack_nav(event.current_buffer, event.key_sequence[-1].key, stack_nav_state)
 
     def _row_step() -> int:
         try:

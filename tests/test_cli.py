@@ -248,3 +248,36 @@ def test_cli_history_streams_and_autoclears(tmp_path, monkeypatch):
     # writes after the clear land in the transcript too
     cl.cli_log_write(log, state, "after clear\n")
     assert "after clear" in hist.read_text()
+
+
+def test_prompt_stack_push_and_nav(tmp_path):
+    """↑/↓ rewrite the prompt field from the recall stack (newest last),
+    ↓ past the newest returns the draft the field held, repeats collapse."""
+    from types import SimpleNamespace
+    from taca_cli import cli as cl
+
+    cl._PROMPT_STACK.clear()
+    cl.push_prompt_stack("run the tests")
+    cl.push_prompt_stack("fix the model")
+    cl.push_prompt_stack("fix the model")   # repeat: no duplicate
+    assert cl._PROMPT_STACK == ["run the tests", "fix the model"]
+
+    buf = SimpleNamespace(text="", cursor_position=0)
+    nav = {"idx": None, "draft": ""}
+    buf.text = "draft in progress"
+    cl.prompt_stack_nav(buf, "up", nav)                    # newest
+    assert buf.text == "fix the model" and buf.cursor_position == len(buf.text)
+    cl.prompt_stack_nav(buf, "up", nav)                    # older
+    assert buf.text == "run the tests"
+    cl.prompt_stack_nav(buf, "up", nav)                    # oldest — stays
+    assert buf.text == "run the tests"
+    cl.prompt_stack_nav(buf, "down", nav)                  # newer
+    assert buf.text == "fix the model"
+    cl.prompt_stack_nav(buf, "down", nav)                  # past newest — draft
+    assert buf.text == "draft in progress" and nav["idx"] is None
+
+    # empty stack: arrows do nothing (default caret behavior untouched)
+    cl._PROMPT_STACK.clear()
+    buf.text = "unchanged"
+    cl.prompt_stack_nav(buf, "up", nav)
+    assert buf.text == "unchanged"

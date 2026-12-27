@@ -608,3 +608,10 @@ taca-cli; the generic fixes that came out of the same session STAY:
     forked but fails in the full in-process run (some earlier test leaks
     state); bisect sweeps kept hitting the -p no:cacheprovider +
     @/tmp-args pitfalls; rerun with pytest-forked (installed) if it bites.
+14. **Prompt-stack recall (↑/↓, 2026-12-27, pushed)** — every submitted
+    prompt (tasks, /commands too) lands in _PROMPT_STACK (newest last,
+    exact-repeat collapses, 200 cap); ↑/↓ in the input field rewrite the
+    field: ↑ walks back (caret at end), ↓ forward, past newest returns the
+    draft the field held; empty stack → default caret arrows. Approvals
+    keep their own ↑/↓ menu (filter). push_prompt_stack /
+    prompt_stack_nav module-level; on_accept records; 20 cli tests green.
