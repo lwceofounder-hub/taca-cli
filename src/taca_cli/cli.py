@@ -60,7 +60,7 @@ SLASH_COMMANDS = {
     "/launch": "build + run the current project's app (detached, log: ~/.taca/launch/)",
     "/command <shell>": "run a shell command directly (no model), e.g. /command java -version",
     "/compact": "summarize history to reclaim context",
-    "/context <8k|16k|32k|64k>": "set the model context window",
+    "/context <8k|16k|...|1M>": "set the model context window (8k–1M)",
     "/turn <n>": "set the per-task tool-turn budget (default 20)",
     "/session <name>": "save the session now (with a name → named snapshot)",
     "/resume [name]": "resume the latest session (no name), a named one, or `list`",
@@ -1220,12 +1220,30 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
         except Exception:
             width = cols
         def _ctx_label(n):
+            if n >= 1048576 and n % 1048576 == 0:
+                return "%dM" % (n // 1048576)
             if n % 1024 == 0:
                 return "%dk" % (n // 1024)
             return str(n)
 
         turns = agent.config.max_turns
         extra = int(getattr(agent.config, "max_auto_continues", 0) or 0)
+        # connection line: where requests go + the masked key (so a wrong
+        # base_url / missing key is VISIBLE without opening a REPL command)
+        try:
+            from urllib.parse import urlparse as _urlparse_parse
+        except Exception:
+            _urlparse_parse = None
+        try:
+            host = (_urlparse_parse(str(agent.config.base_url or "")).hostname
+                    or str(agent.config.base_url))
+        except Exception:
+            host = str(agent.config.base_url or "")
+        key = str(agent.config.api_key or "").strip()
+        key_disp = "(no key)" if not key or key == "not-needed" else (
+            key[:4] + "…" + key[-4:] if len(key) > 12 else "●" * len(key))
+        cloud = "cloud" if host and host not in ("localhost", "0.0.0.0", "::1") \
+            and not host.startswith("127.") else "local"
         buf = io.StringIO()
         Console(file=buf, force_terminal=True, color_system="256", width=max(20, width)).print(
             Panel(
@@ -1233,6 +1251,8 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
                 f"model [cyan]{agent.model}[/cyan] · approval [magenta]{agent.approval}[/magenta] · "
                 f"turns [cyan]{turns}({extra} auto)[/cyan] · ctx [cyan]{_ctx_label(agent.config.num_ctx)}[/cyan] · "
                 f"workspace [cyan]{agent.workspace}[/cyan]\n"
+                f"api [cyan]{host}[/cyan] [dim]({cloud})[/dim] · key [cyan]{key_disp}[/cyan]"
+                "\n"
                 "[dim]/help for commands · type freely while working (it queues) · "
             "wheel/PgUp/PgDn scroll · drag = copy · Alt+M = native select[/dim]",
                 border_style="magenta",
@@ -1336,18 +1356,20 @@ def _handle_slash(agent: Agent, config: TacaConfig, line: str, console=None) -> 
         return False
     if command == "/context":
         parse = (argument.strip().lower() or "")
-        sizes = {"4k": 4096, "8k": 8192, "16k": 16384, "32k": 32768, "64k": 65536}
+        sizes = {"8k": 8192, "16k": 16384, "32k": 32768, "64k": 65536,
+                 "128k": 131072, "256k": 262144, "512k": 524288,
+                 "1m": 1048576}
         if parse in sizes:
             agent.set_context(sizes[parse])
             config.save()
             console.print(f"[dim]saved to {config_path()} [/dim]" if False else "[dim]saved to ~/.taca/config.json[/dim]")
         elif not parse:
-            console.print(f"[cyan]current context: {config.num_ctx} tokens[/cyan] — choose with /context 4k|8k|16k|32k|64k")
+            console.print(f"[cyan]current context: {config.num_ctx} tokens[/cyan] — choose with /context 8k|16k|32k|64k|128k|256k|512k|1M")
         elif parse.isdigit():
             agent.set_context(int(parse))
             config.save()
         else:
-            console.print(f"[red]Unknown size '{escape(parse)}'[/red] — use /context 4k|8k|16k|32k|64k")
+            console.print(f"[red]Unknown size '{escape(parse)}'[/red] — use /context 8k|16k|32k|64k|128k|256k|512k|1M")
         return False
     if command in ("/exit", "/quit"):
         console.print("[dim]bye.[/dim]")

@@ -1444,3 +1444,69 @@ def test_write_results_stamped_with_taxonomy_check(tmp_path):
         {"path": "proj/readme.txt", "content": "notes"})}}
     result2 = json.loads(agent._execute_tool_call(call2))
     assert "NONE of them" in result2["taxonomy"]
+
+
+# ---------------- completion audit (planned items must exist on disk) ------
+
+def test_parse_taxonomy_plan_strict_and_fallback():
+    from taca_cli.agent import _parse_taxonomy_plan
+    strict = "PLAN Mediator -> Behavioral\nPLAN Iterator -> Behavioral.\nPLAN Builder -> Creational/"
+    m = _parse_taxonomy_plan(strict)
+    assert m["Mediator"] == "Behavioral" and m["Iterator"] == "Behavioral."
+    # fallback bullets (only with known folder names)
+    assert _parse_taxonomy_plan("- Observer -> Behavioral",
+                                ["Creational", "Structural", "Behavioral"]
+                                )["Observer"] == "Behavioral"
+    assert _parse_taxonomy_plan("no plan here") == {}
+
+
+def test_task_run_audits_missing_planned_items(tmp_path):
+    """gpt-oss wrote 10/11 behavioral patterns and declared victory. With the
+    PLAN mapping captured (unit-tested separately), the completion audit
+    notices Mediator is missing and forces the model to write it."""
+    import io as _io
+    console = Console(file=_io.StringIO(), force_terminal=True, width=100)
+    agent = Agent(TacaConfig(approval_mode="auto", max_turns=8,
+                             max_auto_continues=3), console, tmp_path)
+    agent.client = FakeClient([
+        [FakeEvent(_delta(tool_calls=[_tc(0, call_id="c1", name="write_file",
+                arguments=json.dumps({"path": "p/Behavioral/Observer/Observer.java",
+                                      "content": "// TACA says: o"}))]))],
+        [FakeEvent(_delta(tool_calls=[_tc(0, call_id="c2", name="write_file",
+                arguments=json.dumps({"path": "p/Creational/Singleton/Singleton.java",
+                                      "content": "// TACA says: s"}))]))],
+        [FakeEvent(_delta(content="done."))],   # 3: audit fires, Mediator missing
+        [FakeEvent(_delta(tool_calls=[_tc(0, call_id="c3", name="write_file",
+                arguments=json.dumps({"path": "p/Behavioral/Mediator/Mediator.java",
+                                      "content": "// TACA says: m"}))]))],  # 4
+        [FakeEvent(_delta(content="done."))],   # 5: audit clean, verify gate
+        [FakeEvent(_delta(content="everything is done."))],          # 6: finalize
+    ])
+    agent.ensure_system()
+    agent._ctx_ensured = True
+    agent.task_taxonomy = ["Creational", "Structural", "Behavioral"]
+    agent.task_item_map = {"Mediator": "Behavioral", "Observer": "Behavioral",
+                           "Singleton": "Creational"}
+    agent.run("Organize into three main folders: Creational, Structural, and Behavioral")
+    audit_msgs = [str(m.get("content") or "") for m in agent.messages
+                  if m.get("role") == "user"
+                  and "COMPLETION AUDIT" in str(m.get("content") or "")]
+    assert audit_msgs and "Mediator (in Behavioral)" in audit_msgs[-1]
+    assert (tmp_path / "p" / "Behavioral" / "Mediator" / "Mediator.java").exists()
+    assert not (getattr(agent, "task_item_map", None) is None)
+
+
+def test_base_url_strips_pasted_invoke_suffix(tmp_path, monkeypatch):
+    """Pasting the full invoke URL ( Vultr console shows .../chat/completions)
+    made every request 404 via path-doubling — set_base_url normalizes it."""
+    import os as _os
+    monkeypatch.setenv("TACA_HOME", str(tmp_path))  # config.save() stays in tmp
+    agent = build_agent(tmp_path, [])
+    monkeypatch.setattr(Agent, "list_models", lambda self: ["glm-5.3-flash"], raising=False)
+    agent.set_base_url("https://api.vultrinference.com/v1/chat/completions")
+    assert agent.config.base_url == "https://api.vultrinference.com/v1"
+    agent.set_base_url("https://api.example.com/v1/")
+    assert agent.config.base_url == "https://api.example.com/v1"
+    # plain correct URL passes untouched
+    agent.set_base_url("https://api.vultrinference.com/v1")
+    assert agent.config.base_url == "https://api.vultrinference.com/v1"

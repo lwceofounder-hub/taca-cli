@@ -113,6 +113,45 @@ def _is_gof_trio(taxonomy: list[str]) -> bool:
     return {c.lower() for c in (taxonomy or [])} == set(_GOF_23)
 
 
+def _parse_taxonomy_plan(text: str, taxonomy: list[str] | None = None) -> dict:
+    """The model's plan restatement, as demanded by the separation-of-
+    concerns directive: one 'PLAN <item> -> <folder>' line per item. Falls
+    back to any '<item> -> <known-folder>' line when taxonomy names are
+    known. Returns {item: folder}."""
+    out: dict = {}
+    if not text:
+        return out
+    folder_names = [c.lower() for c in (taxonomy or [])]
+    for line in text.splitlines():
+        m = re.match(r"\s*(?:[-*•]\s*)?PLAN\s+(.+?)\s*(?:->|→)\s*(\S.*?)\s*$",
+                     line, re.I)
+        if m and m.group(1) and m.group(2):
+            out[m.group(1).strip()] = m.group(2).strip()
+            continue
+        if folder_names:
+            m = re.match(r"\s*(?:[-*•]\s*)?([\w][\w -]{0,40}?)\s*(?:->|→)\s*"
+                         r"([\w/\. ]+)\s*$", line)
+            if m and m.group(2).strip().lower() in folder_names:
+                out[m.group(1).strip()] = m.group(2).strip()
+    return out
+
+
+def _audit_taxonomy_items(workspace: str | Path, mapping: dict) -> list:
+    """Mapped taxonomy items with NO trace in the workspace tree yet (the
+    nemotron run wrote 10 of 11 behavioral patterns and called it done)."""
+    from .tools.fs import walk_files
+    haystacks = []
+    for f in walk_files(Path(workspace)):
+        haystacks.append(str(f).lower())
+    missing = []
+    for item, folder in mapping.items():
+        il, fl = item.lower(), folder.lower()
+        found = any(il in h and fl.split("/")[0] in h for h in haystacks)
+        if not found:
+            missing.append(f"{item} (in {folder})")
+    return missing
+
+
 def _strip_pattern_suffix(seg: str) -> str:
     core = seg
     for suf in ("patternexample", "pattern", "example", "demo"):
@@ -614,6 +653,7 @@ class Agent:
         self.user_constraints: list[str] = []  # standing requirements from the user's own asks
         self.user_prompts: list[str] = []     # every user task prompt this session (verbatim-ish)
         self.task_taxonomy: list[str] | None = None  # prescribed folder taxonomy of the ACTIVE task
+        self.task_item_map: dict | None = None       # captured PLAN mapping (item -> folder)
         self._last_parse_error: str | None = None
         self._ctx_ensured = False
         self._ctx_ensuring = False
@@ -678,9 +718,9 @@ class Agent:
             self.messages.append({
                 "role": "user",
                 "content": (
-                    "Separation of concerns — BEFORE the first write, restate "
-                    "this task's folder taxonomy as a complete item→folder "
-                    "mapping (one line per item, e.g. 'Observer → "
+                    "Separation of concerns — BEFORE any write, answer with the "
+                    "complete item→folder mapping, one line per item, EXACT "
+                    "format: 'PLAN <item> -> <folder>' (e.g. 'PLAN Observer -> "
                     "Behavioral/'). THEN place every file into the folder its "
                     "item was mapped to. On EVERY write_file call, check that "
                     "the parent directory name RELATES to the content being "
@@ -692,6 +732,7 @@ class Agent:
             pass  # /continue on an existing task: keep the task's taxonomy
         else:
             self.task_taxonomy = None  # a fresh, non-taxonomic ask
+            self.task_item_map = None  # ...and its captured plan
         self.user_prompts.append(user_input.strip()[:4000])
         if len(self.user_prompts) > 20:
             self.user_prompts.pop(0)
@@ -911,6 +952,50 @@ class Agent:
                                             "until the steps actually ran."),
                             })
                             continue
+                        # COMPLETION AUDIT (prescribed taxonomies, ANY project):
+                        # capture the model's PLAN mapping if not yet captured,
+                        # then verify every mapped item exists on disk — missing
+                        # items continue the task instead of accepting "done"
+                        # (the nemotron run wrote 10 of 11 patterns and stopped).
+                        taxo = getattr(self, "task_taxonomy", None)
+                        if taxo and self._continuations < 3 \
+                                and not self.cancel_requested.is_set():
+                            mapping = getattr(self, "task_item_map", None)
+                            if not mapping:
+                                parsed = _parse_taxonomy_plan(text, taxo)
+                                if parsed and len(parsed) >= 2:
+                                    self.task_item_map = parsed
+                                    self.console.print(
+                                        "[dim]taxonomy plan captured — "
+                                        f"{len(parsed)} items; completion will be "
+                                        "audited against it[/dim]")
+                                    self.messages.append({
+                                        "role": "user",
+                                        "content": (
+                                            "Plan received and locked as the "
+                                            "completion contract — every planned "
+                                            "item MUST exist on disk before this "
+                                            "task is done. Proceed with the writes."),
+                                    })
+                                    self._continuations += 1
+                                    continue
+                            else:
+                                missing = _audit_taxonomy_items(self.workspace, mapping)
+                                if missing:
+                                    self.console.print(
+                                        "[yellow]completion audit: "
+                                        f"{len(missing)} planned item(s) missing[/yellow]")
+                                    self.messages.append({
+                                        "role": "user",
+                                        "content": (
+                                            "COMPLETION AUDIT — these planned items "
+                                            "are NOT on disk yet: "
+                                            + "; ".join(missing)
+                                            + ". Create each one now, in its "
+                                              "planned folder, then finish."),
+                                    })
+                                    self._continuations += 1
+                                    continue
                         # Verify gate: files were written this task and the
                         # model wants to stop — require a build/test pass on
                         # the generated code first (once; garbage like
@@ -2720,6 +2805,16 @@ class Agent:
             return
         if "://" not in url:
             url = "http://" + url
+        # a full INVOKE URL pasted instead of a base URL: taca appends the
+        # resource itself, so the request would double up and 404 (Vultr
+        # paste 2026-12-27: ".../v1/chat/completions"). Strip the resource.
+        for suf in ("/chat/completions", "/completions", "/embeddings",
+                    "/models", "/responses"):
+            if url.lower().endswith(suf):
+                url = url[:-len(suf)].rstrip("/")
+        # a bare trailing slash keeps "//path" doubling away — drop it
+        if url.count("/") > 2:
+            url = url.rstrip("/")
         self.config.base_url = url
         self._rebuild_client()
         self.config.save()
