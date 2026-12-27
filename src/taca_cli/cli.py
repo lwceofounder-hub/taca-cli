@@ -1228,22 +1228,6 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
 
         turns = agent.config.max_turns
         extra = int(getattr(agent.config, "max_auto_continues", 0) or 0)
-        # connection line: where requests go + the masked key (so a wrong
-        # base_url / missing key is VISIBLE without opening a REPL command)
-        try:
-            from urllib.parse import urlparse as _urlparse_parse
-        except Exception:
-            _urlparse_parse = None
-        try:
-            host = (_urlparse_parse(str(agent.config.base_url or "")).hostname
-                    or str(agent.config.base_url))
-        except Exception:
-            host = str(agent.config.base_url or "")
-        key = str(agent.config.api_key or "").strip()
-        key_disp = "(no key)" if not key or key == "not-needed" else (
-            key[:4] + "…" + key[-4:] if len(key) > 12 else "●" * len(key))
-        cloud = "cloud" if host and host not in ("localhost", "0.0.0.0", "::1") \
-            and not host.startswith("127.") else "local"
         buf = io.StringIO()
         Console(file=buf, force_terminal=True, color_system="256", width=max(20, width)).print(
             Panel(
@@ -1251,8 +1235,6 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
                 f"model [cyan]{agent.model}[/cyan] · approval [magenta]{agent.approval}[/magenta] · "
                 f"turns [cyan]{turns}({extra} auto)[/cyan] · ctx [cyan]{_ctx_label(agent.config.num_ctx)}[/cyan] · "
                 f"workspace [cyan]{agent.workspace}[/cyan]\n"
-                f"api [cyan]{host}[/cyan] [dim]({cloud})[/dim] · key [cyan]{key_disp}[/cyan]"
-                "\n"
                 "[dim]/help for commands · type freely while working (it queues) · "
             "wheel/PgUp/PgDn scroll · drag = copy · Alt+M = native select[/dim]",
                 border_style="magenta",
