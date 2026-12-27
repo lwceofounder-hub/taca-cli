@@ -1274,6 +1274,31 @@ class Agent:
                     )
             except RETRYABLE as exc:
                 last_exc = exc
+                # a cloud endpoint that accepts the connection but never
+                # sends bytes is a SERVER-SIDE wedge (verified 2026-12-27:
+                # NVIDIA integrate hangs z-ai/glm-5.3-flash — 0 bytes, even
+                # with the vendor's own sample payload, while /v1/models
+                # answers instantly). Fail fast + say why instead of ~8 min
+                # of silent retries.
+                if isinstance(exc, APITimeoutError) and self._is_cloud_url():
+                    streak = getattr(self, "_cloud_timeout_streak", 0) + 1
+                    self._cloud_timeout_streak = streak
+                    if streak == 1:
+                        self.console.print(
+                            "[yellow]Cloud endpoint accepted the request but sent "
+                            "nothing for 90s — likely a server-side issue for this "
+                            "model. Retrying once…[/yellow]")
+                        time.sleep(min(1 * attempt, 3))
+                        continue
+                    self._clear_nudge()
+                    self._api_failed = True
+                    self.console.print(
+                        "[red]The model server is silent server-side (0 bytes, "
+                        "timed out twice). The cloud host is having issues with "
+                        "this model — retry later, or pick another model with "
+                        "/model. Everything is saved; /continue resumes this "
+                        "task.[/red]")
+                    return "", []
                 self.console.print(
                     f"[dim]API error ({type(exc).__name__}); retrying (attempt {attempt}/{MAX_RETRIES})...[/dim]"
                 )
