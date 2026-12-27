@@ -156,6 +156,12 @@ Pushed through **8f04c2f**. The following fixes are DONE and suite-verified
    test_binary_document_formats_refused.
 
 Open next steps:
+- ~~Installer PATH wiring~~ — DONE 2026-12-27, commit 86cbbcd: fresh Macs
+  left `taca` uncallable (~/.local/bin is not on a default PATH and the
+  installer only warned). install.sh now appends an idempotent markered
+  PATH block to the rc file (zsh/bash/fish/sh), uninstall removes it,
+  re-runs don't duplicate it. Verified e2e via the real curl-pipe into an
+  isolated fake HOME: fresh interactive zsh resolves `taca 0.1.0`.
 - install.ps1 for Windows (user asked about `curl | bash` on Windows;
   WSL works as-is but native Windows breaks on the `.venv/bin/` layout +
   symlink). DO NOT build until the user asks explicitly.
