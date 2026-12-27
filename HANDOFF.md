@@ -32,6 +32,33 @@ restores every setting to its defaults.
   crop fix that landed after 8f04c2f). REPL-only (mark is None in tests).
   Falls back to plain print if Markdown rendering raises.
 
+## Session resume point — 2026-12-27 (LATEST: evening, read this first)
+
+Live on main (through 8749a36 + README; suite green with --forked, installed
+snapshot updated to match). The DesignPatternsWithJava project is FINALIZED
+in the user's workspace: 23/23 patterns (Behavioral 11 incl. mediator),
+121 files with per-pattern tests, 0 compile errors, Main runs demos + single
+dispatch (nemotron-bolt-full live run did it; completion audit filled the
+missing Mediator). User's cloud setup: Vultr Inference
+(https://api.vultrinference.com/v1, model glm-5.3-flash — key verified 200;
+earlier NVIDIA z-ai key hangs server-side).
+
+LEFT OPEN (resume here):
+1. **In-process suite order quirk** — test_task_run_audits_missing_planned_
+   items passes isolated + --forked (71/71 green) but fails in the full
+   in-process run: some earlier test in test_agent.py leaks state (suspect a
+   non-reverted module patch). Bisect repeatedly hit tooling pitfalls
+   (-p no:cacheprovider produced silent empty runs; @/tmp-file pytest args
+   are NOT pytest syntax). A pytest -v --collect-only sweep with plain
+   node-id args + proper exit-code reads is the way in.
+2. **Windows installer (install.ps1)** — NOT built; user will say when.
+3. User conventions encoded (all pushed): namespace io.github.<user> every
+   stack; TACA-says comments; taxonomy plan→place→audit; complete
+   .gitignore, no git init; /uninstall; banner credentials REMOVED
+   (never show base_url/key in UI — user's standing rule); prompt-stack
+   recall; /context to 1M; cli auto-clear + HH-mm-ssss-cli-history.txt
+   transcript; cloud silent-wedge fail-fast; base-url invoke-suffix strip.
+
 ## Session resume point — 2026-12-27 (after 8f04c2f)
 
 Pushed through **8f04c2f**. The following fixes are DONE and suite-verified
