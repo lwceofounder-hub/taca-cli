@@ -99,3 +99,116 @@ def test_sgr_mouse_tail_is_scrubbed():
 def test_normal_text_is_never_touched():
     for text in ("hello /launch", "x=24;80", "run 2 tests R", "24;80R1"):
         assert _field_with(text).document.text == text
+
+
+# ---------------- /uninstall ----------------
+
+def _fake_install(tmp_path):
+    """Lay out what curl|bash leaves: <install>/.venv/bin/python + launcher
+    symlink + a markered PATH block in a fake rc file."""
+    from taca_cli import cli as cl
+    home = tmp_path / "home"
+    install = tmp_path / ".local" / "share" / "taca-cli"
+    (install / ".venv" / "bin").mkdir(parents=True)
+    (install / ".venv" / "bin" / "python").write_text("")
+    rc = home / ".zshrc"
+    rc.parent.mkdir(parents=True)
+    rc.write_text('export PATH="/usr/bin"\n'
+                  "# >>> taca-cli >>>\n"
+                  'export PATH="' + str(home / ".local" / "bin") + ':$PATH"\n'
+                  "# <<< taca-cli <<<\n")
+    bin_dir = home / ".local" / "bin"
+    bin_dir.mkdir(parents=True)
+    (bin_dir / "taca").symlink_to(install / ".venv" / "bin" / "taca")
+    return cl, home, install, bin_dir, rc
+
+
+def test_find_install_dir_resolves_the_venv_parent(tmp_path):
+    from taca_cli.cli import _find_install_dir
+    _, _, install, _, _ = _fake_install(tmp_path)
+    fake_exe = install / ".venv" / "bin" / "python"
+    assert _find_install_dir(str(fake_exe)) == install
+
+
+def test_remove_taca_path_block_strips_only_the_block(tmp_path, monkeypatch):
+    import pathlib
+    from taca_cli.cli import _remove_taca_path_block
+    _, home, _install, _bin, rc = _fake_install(tmp_path)
+    monkeypatch.setattr(pathlib.Path, "home", classmethod(lambda cls: home))
+    changed = _remove_taca_path_block()
+    assert rc in changed
+    text = rc.read_text()
+    assert "taca-cli >>>" not in text
+    assert 'export PATH="/usr/bin"' in text          # user's own line survives
+    assert _remove_taca_path_block() == []           # idempotent
+
+
+def test_uninstall_full_flow_removes_all_installer_artifacts(tmp_path, monkeypatch):
+    import pathlib
+    from rich.console import Console
+    from io import StringIO
+    from taca_cli import cli as cl
+    cl_mod, home, install, bin_dir, rc = _fake_install(tmp_path)
+    monkeypatch.setenv("TACA_BIN_DIR", str(bin_dir))
+    monkeypatch.setattr(pathlib.Path, "home", classmethod(lambda cls: home))
+    monkeypatch.setattr(cl_mod, "_find_install_dir", lambda exe: install)
+    buf = StringIO()
+    console = Console(file=buf, force_terminal=True, width=100)
+
+    # step 1: no 'confirm' → nothing removed, instructions shown
+    assert cl_mod._uninstall_taca(console, "") is False
+    assert install.exists() and (bin_dir / "taca").is_symlink()
+
+    # step 2: confirm → app dir + symlink + PATH block gone, ~/.taca kept
+    home_taca = home / ".taca"
+    home_taca.mkdir()
+    (home_taca / "config.json").write_text("{}")
+    assert cl_mod._uninstall_taca(console, "confirm") is True   # True → exit app
+    assert not install.exists()
+    assert not (bin_dir / "taca").exists()
+    assert "taca-cli >>>" not in rc.read_text()
+    assert home_taca.exists()
+
+    # step 3: confirm all → ~/.taca gone too
+    _, _, install2, bin_dir2, _ = _fake_install(tmp_path / "second")
+    monkeypatch.setenv("TACA_BIN_DIR", str(bin_dir2))
+    monkeypatch.setattr(cl_mod, "_find_install_dir", lambda exe: install2)
+    assert cl_mod._uninstall_taca(console, "confirm all") is True
+    assert not (home / ".taca").exists()
+
+
+def test_uninstall_refuses_a_dev_checkout(tmp_path, monkeypatch):
+    """The dev checkout (Documents/Projects/taca-cli, has .git) may NEVER be
+    rm -rf'd by /uninstall — a repo is the user's property."""
+    import pathlib
+    from io import StringIO
+    from rich.console import Console
+    from taca_cli import cli as cl
+    dev = tmp_path / "src"  # fake dev checkout: <src>/.venv/bin/python + .git
+    (dev / ".venv" / "bin").mkdir(parents=True)
+    (dev / ".venv" / "bin" / "python").write_text("")
+    (dev / ".git").mkdir()
+    (dev / "install.sh").write_text("#!/usr/bin/env bash\n")
+    monkeypatch.setattr(cl, "_find_install_dir", lambda exe: dev)
+    console = Console(file=StringIO(), force_terminal=True, width=100)
+    assert cl._do_uninstall(console) is False
+    assert dev.exists()                      # the source tree is untouched
+
+
+def test_handle_slash_uninstall_noop_without_confirm():
+    from io import StringIO
+    from types import SimpleNamespace
+    from rich.console import Console
+    from taca_cli import cli as cl
+    console = Console(file=StringIO(), force_terminal=True, width=400)
+    agent = SimpleNamespace(console=console)
+    assert cl._handle_slash(agent, SimpleNamespace(), "/uninstall",
+                            console=console) is False
+    out = Ansi_scrub(console.file.getvalue())
+    assert "uninstall confirm" in out
+
+
+def Ansi_scrub(text):
+    """Visible text of rich output (the highlighter decorates /tokens)."""
+    import re
+    return re.sub(r"\x1b\[[0-9;]*m", "", text)

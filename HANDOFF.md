@@ -154,6 +154,18 @@ Pushed through **8f04c2f**. The following fixes are DONE and suite-verified
    SAY so instead of writing a stub). Tests:
    test_placeholder_document_refused, test_real_document_content_still_writes,
    test_binary_document_formats_refused.
+10. **/uninstall slash command (2026-12-27, pushed)** — uninstall the entire
+    taca-cli from inside the running app, two-step confirmed:
+    `/uninstall` (no arg) shows what would be removed and asks to retype;
+    `/uninstall confirm` removes the install dir (located from
+    sys.executable → .venv parent), the ~/.local/bin/taca symlink (target
+    compared BEFORE deletion), and every markered PATH block from the rc
+    files; `/uninstall confirm all` additionally removes ~/.taca (config,
+    sessions, logs). Returns True so the app exits (its own venv is gone).
+    SAFETY: a checkout having .git (dev tree, e.g. Documents/Projects/
+    taca-cli running editable) is REFUSED — /uninstall never deletes a
+    git repository. Tests in test_cli.py (fake-install layout, block
+    stripping, full flow, dev-checkout refusal, no-confirm noop).
 
 Open next steps:
 - ~~Installer PATH wiring~~ — DONE 2026-12-27, commit 86cbbcd: fresh Macs

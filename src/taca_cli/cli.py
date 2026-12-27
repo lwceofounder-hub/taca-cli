@@ -65,6 +65,7 @@ SLASH_COMMANDS = {
     "/session <name>": "save the session now (with a name → named snapshot)",
     "/resume [name]": "resume the latest session (no name), a named one, or `list`",
     "/unload": "ask Ollama to free the model's RAM now",
+    "/uninstall": "uninstall the entire taca-cli (then: /uninstall confirm[ all])",
     "/clear": "wipe the conversation AND the on-screen log",
     "/tools": "list tools",
     "/exit": "quit (Ctrl+D also works)",
@@ -1485,6 +1486,8 @@ def _handle_slash(agent: Agent, config: TacaConfig, line: str, console=None) -> 
     elif command == "/unload":
         agent.unload_model()
         console.print(f"[green]Asked {agent.model} to release its RAM (Ollama).[/green]")
+    elif command == "/uninstall":
+        return _uninstall_taca(console, argument)
     elif command == "/tools":
         from .tools import TOOLS_BY_NAME
 
@@ -1496,6 +1499,128 @@ def _handle_slash(agent: Agent, config: TacaConfig, line: str, console=None) -> 
     else:
         console.print(f"[red]Unknown command {command}.[/red] Try /help.")
     return False
+
+
+def _uninstall_rc_candidates() -> list:
+    home = Path.home()
+    return [home / ".zshrc", home / ".zprofile", home / ".bashrc",
+            home / ".bash_profile", home / ".profile",
+            home / ".config" / "fish" / "config.fish"]
+
+
+def _remove_taca_path_block() -> list:
+    """Remove the installer's markered PATH block from every rc file. Returns
+    the files that changed."""
+    changed = []
+    for rc in _uninstall_rc_candidates():
+        if not rc.is_file():
+            continue
+        lines = rc.read_text(encoding="utf-8", errors="replace").splitlines()
+        out, skip = [], False
+        removed = False
+        for ln in lines:
+            if "# >>> taca-cli >>>" in ln:
+                skip, removed = True, True
+                continue
+            if "# <<< taca-cli <<<" in ln:
+                skip = False
+                continue
+            if not skip:
+                out.append(ln)
+        if removed:
+            rc.write_text("\n".join(out).rstrip("\n") + "\n", encoding="utf-8")
+            changed.append(rc)
+    return changed
+
+
+def _find_install_dir(exe_path) -> Path | None:
+    """The taca install directory, from the running python: the venv root's
+    parent (…/<install>/.venv/bin/python). None when not a venv install."""
+    exe = Path(exe_path).resolve()
+    for parent in exe.parents:
+        if parent.name == ".venv":
+            return parent.parent
+        # stop before walking into site-packages of a foreign prefix
+        if parent.name == "site-packages":
+            break
+    return None
+
+
+def _do_uninstall(console) -> bool:
+    """Physically remove the installation: app dir, launcher symlink, rc PATH
+    block. `~/.taca` (config/sessions) is NOT touched here."""
+    import os as _os
+    import sys as _sys
+    install_dir = _find_install_dir(_sys.executable)
+    if install_dir is None:
+        console.print(
+            "[red]/uninstall could not locate an install directory "
+            "(running outside a .venv?).[/red] "
+            "Remove it manually: bash install.sh uninstall (from the source, "
+            "with TACA_INSTALL_DIR set to your install path).")
+        return False
+    if (install_dir / ".git").exists():
+        # a dev/source checkout running via its own .venv (editable install):
+        # deleting a repo is the user's decision, never this command's
+        console.print(
+            f"[yellow]{install_dir} is a SOURCE/DEV checkout (it has .git) — "
+            "/uninstall refuses to delete a git repository. Use it from an "
+            "installed taca (curl|bash install), or run "
+            "`bash install.sh uninstall` from the checkout yourself to keep "
+            "the source.[/yellow]")
+        return False
+    if not install_dir.exists():
+        console.print(f"[yellow]Install directory already gone: {install_dir}[/yellow]")
+    # the launcher symlink must be judged BEFORE the target disappears
+    links = []
+    bin_dir = Path(_os.environ.get("TACA_BIN_DIR", str(Path.home() / ".local/bin")))
+    link = bin_dir / "taca"
+    if link.is_symlink():
+        try:
+            inside = _find_install_dir(_os.readlink(str(link)).replace("bin/taca", "bin/python"))
+        except OSError:
+            inside = None
+        if inside == install_dir:
+            links.append(link)
+    for rc in _remove_taca_path_block():
+        console.print(f"[green]Removed the taca PATH block from {rc}[/green]")
+    import shutil as _shutil
+    for link in links:
+        link.unlink()
+        console.print(f"[green]Removed {link}[/green]")
+    _shutil.rmtree(install_dir, ignore_errors=False)
+    console.print(f"[green]Removed {install_dir}[/green]")
+    return True
+
+
+def _uninstall_taca(console, argument: str) -> bool:
+    """Slash /uninstall: the two-step confirmation guards rm -rf."""
+    low = (argument or "").strip().lower()
+    if low not in ("confirm", "confirm all"):
+        console.print("[yellow]/uninstall removes EVERYTHING taca installed:[/yellow]")
+        console.print("  · the app directory (venv + code)")
+        console.print("  · the launcher symlink (~/.local/bin/taca)")
+        console.print("  · the PATH block added to your shell rc files")
+        console.print("  · with `all`: ALSO ~/.taca (config, sessions, logs)")
+        console.print('[dim]Nothing is removed yet — retype:[/dim] '
+                      '[bold]/uninstall confirm[/bold]   '
+                      '(or [bold]/uninstall confirm all[/bold] to include ~/.taca)')
+        return False
+    wipe_home = (low == "confirm all")
+    if not _do_uninstall(console):
+        return False
+    home = Path.home() / ".taca"
+    if wipe_home:
+        if home.exists():
+            import shutil as _shutil
+            _shutil.rmtree(home, ignore_errors=True)
+            console.print("[green]Removed ~/.taca (config, sessions, logs).[/green]")
+    else:
+        console.print(f"[dim]Kept {home} (config & saved sessions) — "
+                      "delete manually if wanted, or /uninstall confirm all.[/dim]")
+    console.print("[green]taca-cli uninstalled. Goodbye.[/green]")
+    # our own venv is gone — leave the running process cleanly
+    return True
 
 
 def _exit_unload(agent: Agent, config: TacaConfig) -> None:
