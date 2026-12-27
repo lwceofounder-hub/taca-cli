@@ -520,11 +520,15 @@ def test_user_constraints_absorbed_pinned_and_carried(tmp_path):
     agent.run("and then Organize the existing project into three "
               "main folders: Creational, Structural, and Behavioral.")
     assert any(gof[:60] in c for c in agent.user_constraints)
-    # the pin carries them at the attention edge of every request
-    pin_idx = agent._append_ledger_pin()
-    pin = agent.messages[pin_idx]["content"]
-    assert "STILL BINDING" in pin and "self-contained" in pin
-    agent._remove_ledger_pin(pin_idx)
+    # the ask still rides the retained transcript verbatim → the pin stays
+    # silent (standing-task-state recall fires only once history loses it)
+    assert agent._ledger_pin() is None
+    # a turn-budget trim drops the old ask → the pin carries them again
+    saved = list(agent.messages)
+    agent.messages = [m for m in agent.messages if m.get("role") != "user"]
+    pin = agent._ledger_pin()
+    assert pin is not None and "STILL BINDING" in pin and "self-contained" in pin
+    agent.messages = saved
     # compaction folds them in as C| records even when the model ledger omits them
     agent.client = FakeClient([
         [FakeEvent(_delta(content="G|build patterns\nX|23 patterns written\nN|organize folders\nK|cap=1600."))],
@@ -673,6 +677,64 @@ def test_chain_stops_on_queued_exit(tmp_path):
     agent = build_agent(tmp_path, [])
     exited = cli_mod.run_task_chain(agent, agent.config, "/exit")
     assert exited is True
+
+
+def test_queued_input_runs_combined_with_finished_task(tmp_path):
+    """A prompt typed while a task runs must be framed as an addition to the
+    SAME task (one combined context), not run as a disconnected next task."""
+    from taca_cli import cli as cli_mod
+
+    turns = [
+        [FakeEvent(_delta(content="first done"))],
+        [FakeEvent(_delta(content="combined in"))],
+    ]
+    agent = build_agent(tmp_path, turns)
+    agent.queue_input("also make the sidebar collapsible")
+    exited = cli_mod.run_task_chain(agent, agent.config, "first task")
+    assert not exited
+    assert len(agent.client.calls) == 2
+    wire = agent.client.calls[1]["messages"]
+    framed = [str(m.get("content") or "") for m in wire
+              if "(queued while the task above was running)" in str(m.get("content") or "")]
+    assert framed, "combined framing missing from the request"
+    assert "sidebar collapsible" in framed[0]
+    # the agent's own memories hold the VERBATIM ask, not the framing prose
+    assert agent.user_prompts[-1].startswith("also make the sidebar collapsible")
+    assert agent.messages[-1]["content"] == "combined in"
+
+
+def test_combined_queue_stops_when_model_asks_back(tmp_path):
+    """When the combined addition is ambiguous and the model answers with a
+    short question-only reply instead of proceeding, the chain freezes: no
+    further queued item runs until the user answers in the prompt."""
+    from taca_cli import cli as cli_mod
+
+    turns = [
+        [FakeEvent(_delta(content="base UI done"))],
+        [FakeEvent(_delta(content="Dark or light theme? Continue as-is?"))],
+    ]
+    agent = build_agent(tmp_path, turns)
+    agent.queue_input("restyle the whole UI")
+    agent.queue_input("and an unrelated queued follow-up")
+    exited = cli_mod.run_task_chain(agent, agent.config, "build base UI")
+    assert not exited
+    assert len(agent.client.calls) == 2
+    assert agent.ended_with_question() is True
+    # only the item BEHIND the ask stays queued ("restyle…" was consumed)
+    assert agent.pop_queued() == "and an unrelated queued follow-up"
+    assert agent.pop_queued() is None
+
+
+def test_ended_with_question_false_for_prose_or_tool_turns(tmp_path):
+    tool_call = _tc(0, call_id="c4", name="write_file",
+                    arguments='{"path": "a.txt", "content": "x"}')
+    agent = build_agent(tmp_path, [
+        [FakeEvent(_delta(tool_calls=[tool_call]))],
+        [FakeEvent(_delta(content="Wrote it. Anything else to adjust?"))],
+    ])
+    agent.run("write it")
+    # the question rides a normal summary (tool calls happened) → not a stop
+    assert agent.ended_with_question() is False
 
 
 def test_unknown_tool_returns_error_string(tmp_path):
@@ -1084,6 +1146,37 @@ def test_ledger_pin_rides_at_request_tail_not_in_history(tmp_path):
     assert "C|skip=README,CLAUDE" in pin["content"] and "G|map SkyK" in pin["content"]
     # pin is transient: gone from the live history after the turn
     assert not any("standing task state" in str(m.get("content") or "") for m in agent.messages)
+
+
+def test_ledger_pin_skips_requirements_still_visible_in_history(tmp_path):
+    """After the context fix the full conversation stays in history: a
+    standing requirement carried verbatim by a retained user message must
+    NOT be re-stated on every request (no standing-task-state recall each
+    turn). It rides the pin again only once trimmed history loses it, and a
+    compaction ledger keeps G|/C|/N| tags pinned regardless."""
+    agent = build_agent(tmp_path, [
+        [FakeEvent(_delta(content="done."))],
+    ])
+    require = "Keep each pattern self-contained, modular, and independently testable."
+    agent.run("Project Name: DesignPatternsWithJava\n"
+              "Implement all 23 GoF design patterns in Java.\n" + require)
+    # the requirement is visible in the retained ask → the pin is suppressed
+    assert agent._ledger_pin() is None
+    # a turn-budget trim drops the old ask → the requirement rides again
+    saved = list(agent.messages)
+    agent.messages = [m for m in agent.messages if m.get("role") != "user"]
+    pin = agent._ledger_pin()
+    assert pin is not None and "STILL BINDING" in pin and "self-contained" in pin
+    agent.messages = saved
+    # a CTX ledger (post-compaction carrier) keeps G|/C|/N| tags pinned even
+    # though the ledger message itself stays visible in history
+    agent.messages.append({
+        "role": "user",
+        "content": "CTX machine-ledger from prior work:\n"
+                   "G|build 23 patterns\nN|organize folders\n\nContinue the task.",
+    })
+    pin = agent._ledger_pin()
+    assert pin is not None and "G|build 23 patterns" in pin
 
 
 def test_system_prompt_carries_namespace_and_taca_says_rules(tmp_path):

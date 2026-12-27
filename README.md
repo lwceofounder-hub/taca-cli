@@ -152,6 +152,12 @@ REPL commands:
   latest saved session (no name), a named one, or `list` to browse
 - `/tools` — list tools · `/exit` — quit (conversation + paused-task state
   autosave, resumable with `/continue` after a relaunch)
+- `/about` — who built taca: the creator's photo (crisp half-block art),
+  `Created by - Mr. Aye Chan Aung Thwin. (ACAT - TACA)` and two link buttons (`Github`,
+  `Buy me a coffee`) · terminals with OSC 8 (iTerm2, VS Code, Warp…) make
+  them clickable; Apple Terminal can't — there (and everywhere) type
+  `/about github` or `/about coffee` to open a link directly · or the
+  standalone `/github` and `/coffee` slash commands
 - Keyboard: `Esc Esc` resets the prompt box · `/model <TAB>` completes
   server model names · drag the log to copy (Alt+M switches to native
   selection) · **↑/↓ rewrite the prompt field from your submitted-prompt
@@ -175,7 +181,7 @@ Approval model: in the default `ask` mode, every write, edit, scaffold, and shel
 › (input field, always at the bottom — editable, wrapping, /-autocomplete)
 ```
 
-Typing while a task works queues the message (`✓ queued: …`) and runs it right after; `/exit` (or Ctrl+D) always quits instantly, whatever is running. `--yes` or `/auto` skips confirmations entirely.
+Typing while a task works queues the message (`✓ queued: …`) and continues the running task's context with it — one combined effort, not a disconnected follow-up. When the addition is ambiguous or would change direction, taca stops and asks you back (`❓ taca stops to ask`) before anything queued behind it runs; `/exit` (or Ctrl+D) always quits instantly, whatever is running. `--yes` or `/auto` skips confirmations entirely.
 
 While a task runs, a `⣽ working… 00:01:23` footer counts elapsed time live, and each finished task prints its total as `⏱ 00:01:23`.
 

@@ -180,6 +180,9 @@ SLASH_COMMANDS = {
     "/uninstall": "uninstall the entire taca-cli (then: /uninstall confirm[ all])",
     "/clear": "wipe the conversation AND the on-screen log",
     "/tools": "list tools",
+    "/about": "who built taca — creator, photo, links (/about github|coffee opens one)",
+    "/github": "open the creator's github page",
+    "/coffee": "open the creator's Buy me a coffee page",
     "/exit": "quit (Ctrl+D also works)",
 }
 # Slash commands that may block (model calls); they run in the worker too.
@@ -187,7 +190,7 @@ WORKER_SLASH = {"/continue", "/compact", "/init", "/model", "/models"}
 # Slash commands that are safe to apply the instant they're typed, even while
 # a task runs or an approval is pending (they don't touch the conversation).
 INSTANT_SLASH = {"/auto", "/ask", "/help", "/tools", "/launch", "/command",
-                 "/base-url", "/api", "/reset"}
+                 "/base-url", "/api", "/reset", "/about", "/github", "/coffee"}
 
 
 class SlashCompleter(Completer):
@@ -514,10 +517,15 @@ def run_task_chain(agent: Agent, config: TacaConfig, text: str, console=None) ->
     """Run a task, then everything queued behind it. True => tell caller to exit.
 
     Slash commands in the queue are executed inline; paused tasks (declined
-    actions) freeze the chain and leave the remaining queue untouched.
+    actions) freeze the chain and leave the remaining queue untouched. A
+    queued prompt typed while its task ran runs COMBINED with that task —
+    one context, no disconnected follow-up — and when the model needs the
+    user to settle an ambiguity it stops to ask first (like Claude Code),
+    freezing the rest of the queue until the answer lands.
     """
     console = console or agent.console
     exit_flag = False
+    ran_task = False  # a task already finished in this chain (adds context)
     try:
         while text:
             if text.startswith("/"):
@@ -529,10 +537,19 @@ def run_task_chain(agent: Agent, config: TacaConfig, text: str, console=None) ->
                 text = agent.pop_queued()
                 continue
             if not agent.busy:
-                agent.run(text)
+                agent.run(text, combined=ran_task)
                 _idle_unload(agent, config)
+            ran_task = True
             if agent.awaiting_continue:
                 text = None  # paused: keep the queue for /continue
+                break
+            if agent.ended_with_question():
+                # the model asked instead of guessing: the answer must land
+                # before the next queued item runs
+                console.print(
+                    "[yellow]❓ taca stops to ask — reply in the prompt; "
+                    "items queued behind this stay in the queue.[/yellow]"
+                )
                 break
             text = agent.pop_queued()
     except Exception as exc:
@@ -665,7 +682,7 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
         queue = list(agent._queue)
         if queue:
             out.append(("", "\n"))
-            out.append(("class:queued", f"queued ({len(queue)}) — runs after the current task:"))
+            out.append(("class:queued", f"queued ({len(queue)}) — continues the running task's context:"))
             for item in queue[-3:]:
                 out.append(("class:queued-item", f"\n  • {truncate(item, 96)}"))
             if len(queue) > 3:
@@ -781,7 +798,7 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
             agent.queue_input(user_input)
             sink_console.print(
                 f"[cyan]{SPKR_MARKER}[/cyan] {escape(user_input)} "
-                "[dim](queued — runs after the current task)[/dim]"
+                "[dim](queued — continues the running task's context)[/dim]"
             )
             return
         if user_input.startswith("/") and cmd not in WORKER_SLASH:
@@ -1470,6 +1487,31 @@ def _handle_slash(agent: Agent, config: TacaConfig, line: str, console=None) -> 
             config.save()
         else:
             console.print(f"[red]Unknown size '{escape(parse)}'[/red] — use /context 8k|16k|32k|64k|128k|256k|512k|1M")
+        return False
+    if command == "/github":
+        from .about import open_link
+        console.print("[green]Opening the creator's github…[/green]")
+        console.print("[dim]%s[/dim]" % open_link("github"))
+        return False
+    if command == "/coffee":
+        from .about import open_link
+        console.print("[green]Opening the creator's Buy me a coffee…[/green]")
+        console.print("[dim]%s[/dim]" % open_link("coffee"))
+        return False
+    if command == "/about":
+        from .about import open_link, print_about
+        arg = argument.strip().lower()
+        if arg in ("github", "gh", "site"):
+            console.print("[green]Opening %s…[/green]" % "github")
+            console.print("[dim]%s[/dim]" % open_link(arg))
+        elif arg in ("coffee", "buymeacoffee", "bmc"):
+            console.print("[green]Opening buy me a coffee…[/green]")
+            console.print("[dim]%s[/dim]" % open_link(arg))
+        elif arg:
+            console.print("[red]Unknown link '%s'[/red] — /about github or /about coffee"
+                          % escape(arg))
+        else:
+            print_about(console)
         return False
     if command in ("/exit", "/quit"):
         console.print("[dim]bye.[/dim]")

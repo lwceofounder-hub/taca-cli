@@ -700,8 +700,24 @@ class Agent:
 
     # -- public entry ---------------------------------------------------------
 
-    def run(self, user_input: str) -> None:
-        """Run one user request to completion (multi-turn tool loop)."""
+    _COMBINED_NOTE = (
+        "(queued while the task above was running) {text}\n\n"
+        "The user typed this WHILE the task above was running: treat it as "
+        "part of the current effort — one combined context with that task, "
+        "not a separate new task. If it contradicts what has already been "
+        "done or the right approach is genuinely ambiguous, do NOT change "
+        "direction silently: stop there and answer with one short question "
+        "for the user instead."
+    )
+
+    def run(self, user_input: str, combined: bool = False) -> None:
+        """Run one user request to completion (multi-turn tool loop).
+
+        combined=True: the input was queued while the previous task ran.
+        It is framed as an addition to that task — one combined context
+        (still the task's taxonomy, constraints stay absorbed) — and the
+        model is told to stop with a question for the user rather than
+        silently change direction when the addition is ambiguous."""
         self._denied = False
         self._continuations = 0
         self._saw_tool_turn = False
@@ -710,9 +726,12 @@ class Agent:
         self.busy = True
         self._started_at = time.monotonic()
         self.cancel_requested.clear()
+        original = user_input
+        if combined:
+            user_input = self._COMBINED_NOTE.format(text=user_input)
         self.messages.append({"role": "user", "content": user_input})
-        self._absorb_user_constraints(user_input)
-        taxo = _parse_taxonomy(user_input)
+        self._absorb_user_constraints(original)
+        taxo = _parse_taxonomy(original)
         if taxo:
             self.task_taxonomy = taxo
             self.messages.append({
@@ -728,12 +747,12 @@ class Agent:
                     "re-checking is a failure. Prescribed folders: ["
                     + ", ".join(taxo) + "]."),
             })
-        elif user_input.strip().lower().startswith("continue the paused task"):
-            pass  # /continue on an existing task: keep the task's taxonomy
+        elif combined or user_input.strip().lower().startswith("continue the paused task"):
+            pass  # /continue or a queued addition: keep the task's taxonomy
         else:
             self.task_taxonomy = None  # a fresh, non-taxonomic ask
             self.task_item_map = None  # ...and its captured plan
-        self.user_prompts.append(user_input.strip()[:4000])
+        self.user_prompts.append(original.strip()[:4000])
         if len(self.user_prompts) > 20:
             self.user_prompts.pop(0)
         # appended after EVERY task request: the completeness contract
@@ -1705,10 +1724,11 @@ class Agent:
     def _absorb_user_constraints(self, text: str) -> None:
         """Deterministic requirement persistence. Requirement-style lines from
         the USER'S OWN prompt are captured verbatim and re-stated at the
-        attention edge every turn (the ledger pin) — and re-embedded into
-        every compaction ledger as C| records, no summarizer deciding their
-        fate. Follow-up tasks like 'organize the folders' keep the original
-        'Keep each pattern self-contained, modular…' constraints binding."""
+        attention edge (the ledger pin) whenever the retained history no
+        longer carries them — and re-embedded into every compaction ledger
+        as C| records, no summarizer deciding their fate. Follow-up tasks
+        like 'organize the folders' keep the original 'Keep each pattern
+        self-contained, modular…' constraints binding."""
         for raw in (text or "").splitlines():
             line = raw.strip()
             if not (25 <= len(line) <= 220):
@@ -2544,16 +2564,47 @@ class Agent:
     def pop_queued(self) -> str | None:
         return self._queue.popleft() if self._queue else None
 
+    _QUESTION_STOP_RE = re.compile(
+        r"\b(wrote|written|created|fixed|added|updated|implemented|completed"
+        r"|passed|done|found|deleted|removed|replaced|verified)\b", re.I)
+
+    def ended_with_question(self) -> bool:
+        """True when the LAST assistant turn is a question-only reply: the
+        model stepped back to ask the user (run_task_chain stops before it
+        so the answer lands first). Conservative: no tool calls this turn,
+        short, ends with '?', and carries no completed-work narrative — a
+        status summary that happens to end with a question keeps the chain
+        running."""
+        for m in reversed(self.messages):
+            if m.get("role") == "assistant":
+                content = str(m.get("content") or "").strip()
+                if not content or m.get("tool_calls") or len(content) > 500 \
+                        or not content.endswith("?"):
+                    return False
+                return not self._QUESTION_STOP_RE.search(content)
+        return False
+
     def _ledger_pin(self) -> str | None:
         """A short reminder with the critical ledger state, appended to the
         END of each request. Small models lose track of mid-prompt content
         ('lost in the middle'); goal + user constraints + next steps belong
         at the attention edge, not drifting into the middle over turns.
-        The USER'S OWN standing requirements ride the pin from the first
-        turn (no ledger needed yet). Transient: appended per request,
-        removed right after."""
+        The USER'S OWN standing requirements ride the pin ONLY when the
+        retained history no longer carries them verbatim (turn-budget trims,
+        hard truncation drop old user messages): with the full conversation
+        still present, re-stating them every request just duplicates the
+        transcript. After a compaction, the G|/C|/N| ledger tags still ride
+        the pin whenever a CTX ledger is the live carrier of the goal.
+        Transient: appended per request, removed right after."""
         pins: list = []
-        reqs = [c[:120] for c in getattr(self, "user_constraints", [])[-6:]]
+        reqs = []
+        if getattr(self, "user_constraints", [])[-6:]:
+            visible = "\n".join(
+                str(m.get("content") or "") for m in self.messages
+                if m.get("role") in ("user", "tool")
+            ).lower()
+            reqs = [c[:120] for c in self.user_constraints[-6:]
+                    if c[:60].lower() not in visible]
         if reqs:
             pins.append("USER REQUIREMENTS from the original ask (STILL BINDING): "
                         + " ; ".join(reqs))
