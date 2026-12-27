@@ -72,8 +72,93 @@ Pushed through **8f04c2f**. The following fixes are DONE and suite-verified
    (`shasum ~/.taca/config.json` before/after — verified UNCHANGED).
    NEVER edit the user's `~/.taca/config.json` by hand: the running
    session holds values in memory and re-saves over any manual edit.
+6. **Nemotron 500 "expected 'call:' prefix" killed the task — fixed**
+   (live session 2026-12-27, user's re-run of the DesignPatterns ask):
+   the llama.cpp nemotron tool-call parser raises 500
+   `expected 'call:' prefix` when the model skips the literal `call:`
+   header inside its tool-call wrapper. The APIStatusError-500 branch's
+   keyword list did not match it → final else → `_api_failed` →
+   "Reply stream lost mid-task" (one 500 killed a 5-minute task).
+   Fix: module-level `_TOOL_PARSE_ERROR_TOKENS` + `_is_tool_parse_error()`
+   shared by BOTH the 500 branch and the generic mid-stream exception
+   branch (also gained `invalid tool call arguments` — seen in run logs —
+   and `prediction aborted` now treated as parse-error in the 500 branch
+   too); `_tool_parse_nudge` gained a `'call:'` branch telling the model
+   to emit ONE clean tool call with no prose.
+7. **create_project result + system prompt now anchor paths to the
+   project folder** — same live session: after `create_project`, the
+   model assumed the tool base "moved into" the project, `mkdir -p
+   src/...` landed in the WORKSPACE root → a tree of stray EMPTY folders
+   next to the project (files themselves were written correctly). Now
+   `create_project`'s result carries a `note` (paths stay
+   WORKSPACE-relative, prefix every project path with `<project>/`,
+   `cd <project> && ...` in shell, write_file makes parents — never
+   `mkdir -p` for source dirs), and SYSTEM_PROMPT_TEMPLATE gained a
+   PATH ANCHORING bullet with the same rules. Tests:
+   `test_nemotron_call_prefix_500_retries_instead_of_dying`,
+   `test_result_note_anchors_path_to_project_prefix`.
+8. **User's standing code conventions, ALL stacks (2026-12-27)** — asked
+   for on nemotron + DesignPatterns runs, user's exact words in quotes:
+   a) NAMESPACE: source under the reverse-domain namespace
+   ("io.github.ayechanaungthwin, that's src/io/github/ayechanaungthwin").
+   `scaffold.code_namespace()` (TACA_CODE_NAMESPACE env override, else
+   io.github.<osuser>) + `code_author()`; templates bake it in: java →
+   src/<ns-as-dirs>/Main.java + package + run cmd as `// TACA says:`
+   comment ({name} resolved inside _java_steps — java skips .format for
+   raw-brace safety), csharp* → `<RootNamespace>{ns}.{pkg}</RootNamespace>`
+   + namespace lines; node-ts → scoped `"name": "@<handle>/<npmname>"`
+   (lowercased via npm_name()), rust/python → author metadata;
+   SYSTEM_PROMPT NAMESPACE RULE maps go (`github.com/<user>/<project>`
+   module), vue/node, ruby, arduino, C, python too.
+   b) TACA SAYS: ALL comments the model writes in code files are
+   `TACA says:` comments — `// TACA says: <what>` single-line
+   (`# TACA says:` where the line comment is `#`), `/* TACA says: ... */`
+   multiline, `<!-- TACA says: -->` for markup (vue/xml/html). No bare
+   comments without the prefix; commands still never live as code —
+   run_shell runs them, and the `_rejects_shell_as_code` refusal message
+   (fs.py) teaches the convention.
+   c) TAXONOMY LOCK (the `designpatterns/iter/` bug — iterator landed as a
+   sibling of Behavioral instead of inside it): user-prescribed folder
+   taxonomies must be restated first, every file inside exactly one
+   prescribed category, placement verified once before done (strays moved
+   with mv + package/import fixups). Prompt rule.
+   d) GITIGNORE FIRST: create_project now writes a COMPLETE curated
+   .gitignore (OS/editor junk, .env*, logs, dependency caches +
+   per-stack artifacts) before anything else — the per-template
+   .gitignore keys were REMOVED from all step dicts (single source);
+   hand-built stacks (go/vue/ruby/arduino) get a prompt rule to make a
+   full-covering .gitignore one of their first steps.
+   Tests: test_java_main_lives_in_code_namespace_with_package,
+   test_code_namespace_env_override, test_csharp_templates_carry_the_namespace,
+   test_node_package_uses_scoped_name, test_rust_crate_carries_author_metadata,
+   test_python_pyproject_carries_author_metadata,
+   test_gitignore_covers_full_structure,
+   test_system_prompt_carries_namespace_and_taca_says_rules.
+9. **Placeholder documents — fixed (user hit 2026-12-27)** — asked for a
+   500-word Korean essay in GeneralAungSan.txt, nemotron wrote the
+   one-line stub "(Essay content in Korean, approximately 500 words, about
+   General Aung San)", admitted it in prose, and the verify gate passed
+   ("no project → builds not applicable"). New `write_file` guard
+   `_rejects_stub_document` (fs.py): (a) binary document formats
+   (.doc/.docx/.odt/.pdf/...) always refused — text writes are corrupt
+   files; guidance → .txt/.md; (b) text docs (.txt/.md/.rst/.tex/.csv/
+   .srt): empty content refused (mirrors the code-file empty guard), and
+   stub shapes refused — parenthetical first line
+   `\((essay|article|content|summary|description|…)` at any length, or
+   short (<400) content with stub hints ("placeholder",
+   "approximately", "…goes here") / a word-count pattern ("500 words")
+   or a description parenthetical. Refusal message tells the model to
+   compose the REAL text in the same call and that a placeholder is not
+   a completion. SYSTEM_PROMPT gained "NO PLACEHOLDER DOCUMENTS"
+   (never describe-instead-of-contain; if the ask is beyond the model,
+   SAY so instead of writing a stub). Tests:
+   test_placeholder_document_refused, test_real_document_content_still_writes,
+   test_binary_document_formats_refused.
 
 Open next steps:
+- install.ps1 for Windows (user asked about `curl | bash` on Windows;
+  WSL works as-is but native Windows breaks on the `.venv/bin/` layout +
+  symlink). DO NOT build until the user asks explicitly.
 - ~~commit + push items 1–5~~ — DONE (user's explicit yes; see the commit
   this file rides with / the commit following 364de40).
 - Consider a default `end_line` window for read_file (nemotron walks files

@@ -30,10 +30,31 @@ from rich.text import Text
 from .config import TacaConfig
 from .tools import OPENAI_TOOL_SPECS, TOOLS_BY_NAME
 from .tools.base import ToolError, truncate
+from .tools.scaffold import code_namespace as _code_namespace
 
 MAX_RETRIES = 5
 MAX_TOOL_RESULT_CHARS = 30_000
 RETRYABLE = (APIConnectionError, APITimeoutError, RateLimitError)
+
+# Server-side tool-call parser failures (llama.cpp / Ollama / vLLM convert
+# model text into OpenAI tool calls and raise when the wrapper is malformed).
+# The model can fix itself on a nudged retry, so this class must NEVER kill
+# the task. Tokens seen in the wild, keyed by the server's error message:
+#   "error parsing tool call: unexpected end of JSON input"  (arguments cut off)
+#   "llama-server returned invalid tool call arguments"
+#   "expected 'call:' prefix"  (nemotron family: model skipped the literal
+#     'call:' header inside its tool-call wrapper — llama.cpp nemotron parser)
+_TOOL_PARSE_ERROR_TOKENS = (
+    "function_calls", "wrapper", "end of json", "json input",
+    "error parsing tool call", "repeat limit", "prediction aborted",
+    "invalid tool call arguments",
+    "'call:'", "call: prefix",
+)
+
+
+def _is_tool_parse_error(text: str) -> bool:
+    lowered = (text or "").lower()
+    return any(tok in lowered for tok in _TOOL_PARSE_ERROR_TOKENS)
 
 
 def _error_trace(message: str) -> None:
@@ -224,6 +245,71 @@ never invent a fresh project name for a redo.
 `create_project` tool when a template fits; for other stacks, create that \
 folder yourself (write paths like `my-project/...`) and never scatter project \
 files in the workspace root.
+- PATH ANCHORING: tool paths ALWAYS resolve from the workspace root — tools \
+never "move into" the project directory. After create_project (or whenever a \
+project folder exists), every project file path MUST include that folder \
+prefix (`MyProj/src/Main.java`), and shell commands must cd into it \
+(`cd MyProj && ...`). A bare `src/...` path lands OUTSIDE the project — \
+that creates stray folders in the workspace root, which is a failure. \
+NEVER run `mkdir -p` for source/package folders: write_file and edit_file \
+create parent directories themselves.
+- NAMESPACE RULE — every coding project, EVERY stack, gets the user's \
+reverse-domain identity `{code_namespace}`, using each language's own \
+convention:
+  Java: `package io.github.<user>;` mirrored by folders
+  `src/io/github/<user>/...` (create_project pre-arranges it — match it);
+  C#: `namespace io.github.<user>.<Project>;`;
+  Go: go.mod `module github.com/<user>/<project>` — all imports follow it;
+  Node/TS/Electron/Vue: npm-scoped `"name": "@<user>/<project>"` in
+  package.json (+ author field), code in src/;
+  Python: package under `src/<pkg>/` + `authors` metadata in pyproject;
+  Ruby: gem named for the project, `lib/<project>.rb`, gemspec author = user;
+  Rust: crate named for the project, `authors` in Cargo.toml;
+  Arduino/C(++): CamelCase sketch/library folder for the project, code under
+  its src/ (or the sketch root), author metadata in library.properties;
+  C (no namespace): owner's code still lives in a dedicated project folder,
+  never loose at the workspace root.
+  When a stack has no language identifier for it, mirror
+  `io/github/<user>` in the src folder path. NEVER write bare
+  `src/Main.java`-style files that skip the namespace.
+- TACA SAYS — every comment in code is a TACA comment: ALL comments the \
+model writes inside a code file start with the prefix `TACA says:` — \
+single line `// TACA says: <what>` (Java/JS/TS/C/C++/Go/Rust), \
+`# TACA says: <what>` (Python/Ruby/Shell), multiline \
+`/* TACA says: <what> */`, markup (Vue templates/HTML/XML): \
+`<!-- TACA says: <what> -->`. NO bare comments without the prefix — \
+a normal `// explanation` comment in any code file is a failure. \
+Also never leave a runnable-looking command in a code file: run it with \
+run_shell (a command worth documenting in code is a `// TACA says:` \
+comment too).
+- NO PLACEHOLDER DOCUMENTS: never write a file that DESCRIBES the requested \
+content instead of containing it ("(Essay content in Korean, ~500 words …)"). \
+For document asks (.txt/.md), compose the FULL real text yourself and write \
+it in ONE write_file call — at the requested length. If the ask is truly \
+beyond your abilities, tell the user plainly INSTEAD of writing a \
+placeholder and admitting it afterwards: no placeholder is a completion. \
+Binary document formats (.doc/.docx/.pdf/.odt) cannot be written as text — \
+use .txt or .md instead.
+- TAXONOMY LOCK: when the user prescribes a folder taxonomy (e.g. "organize \
+into Creational, Structural, Behavioral — a dedicated subfolder per pattern"), \
+restate it FIRST as the full list of category folders and the full list of \
+items each must contain, then place EVERY file under exactly one prescribed \
+category folder. NEVER invent a sibling of the prescribed category folders \
+(e.g. `src/designpatterns/iter/` when the user said Iterator belongs in \
+Behavioral) — a mislocated file is a failure even if it compiles there. \
+Before declaring the task done, verify placement once: list the tree \
+(map_project) and relocate any stray into its prescribed folder via run_shell \
+(`mv` + fix its package/import lines in the same step).
+- GITIGNORE FIRST: every coding project must carry a .gitignore covering its \
+FULL structure BEFORE the first commit. create_project already writes one \
+covering its stack (OS/editor junk, env/log files, dependency caches, build \
+artifacts). For a hand-built stack (go/vue/ruby/arduino/...), make writing \
+that .gitignore one of your FIRST steps: the stack's build outputs, \
+dependency and cache dirs (e.g. go, node_modules/, .bundle/), plus \
+.DS_Store/.idea/ and .env files — never commit them. GIT IS THE USER'S \
+DECISION: never run `git init`, `git commit`, or `git push` on your own \
+initiative — hand-built projects get their files and a .gitignore only; \
+the user starts (or resumes) git themselves.
 - If the user asks to RUN/START/LAUNCH/TEST the app, tell them exactly one \
 thing: type `/launch`. taca then builds and runs the project's app itself \
 (better than improvised shell commands). Improvising a launch command is a failure.
@@ -262,7 +348,7 @@ text-only reply that only describes what you would do is a failure.
 
 
 def system_prompt_for(workspace) -> str:
-    prompt = SYSTEM_PROMPT_TEMPLATE.format(workspace=workspace)
+    prompt = SYSTEM_PROMPT_TEMPLATE.format(workspace=workspace, code_namespace=_code_namespace())
     return prompt
 
 
@@ -1096,11 +1182,8 @@ class Agent:
                         "to resume this task.[/yellow]"
                     )
                     return "", []
-                if getattr(exc, "status_code", None) == 500 and (
-                    "function_calls" in lower or "wrapper" in lower
-                    or "end of json" in lower or "json input" in lower
-                    or "error parsing tool call" in lower
-                    or "repeat limit" in lower
+                if getattr(exc, "status_code", None) == 500 and _is_tool_parse_error(
+                    str(exc)
                 ):
                     # the engine's tool-call parser choked (wrapper or a
                     # truncated-json call — gpt-oss family), OR the model
@@ -1123,9 +1206,7 @@ class Agent:
                     self._non_stream = True
                     self.console.print("[dim]mid-stream failure — switching to non-streaming mode[/dim]")
                 lowered = str(exc).lower()
-                if ("function_calls" in lowered or "wrapper" in lowered
-                        or "end of json" in lowered or "error parsing tool call" in lowered
-                        or "repeat limit" in lowered or "prediction aborted" in lowered):
+                if _is_tool_parse_error(str(exc)):
                     # The engine's tool-call parser rejected the model's
                     # encoding; retry the identical request is useless, so
                     # change the context and carry the server's message.
@@ -1314,6 +1395,13 @@ class Agent:
             extra = (" Your tool call's JSON was cut off mid-stream (incomplete). "
                      "Retry with a much SHORTER payload: split write_file into parts "
                      "of at most 40 lines, or pass fewer arguments in this call.")
+        elif "'call:'" in detail.lower() or "call: prefix" in detail.lower():
+            # nemotron family: the parser requires a literal 'call:' header at
+            # the START of each function-call wrapper; the model skipped it
+            extra = (" The server's tool-call parser expects each function-call "
+                     "wrapper to START with the literal text call: . Emit exactly "
+                     "ONE tool call for the same step, with NO prose before or "
+                     "after it.")
         self.messages.append({
             "role": "user",
             "content": (
@@ -2246,7 +2334,7 @@ class Agent:
     # -- model / session management -------------------------------------------
 
     def system_prompt(self) -> str:
-        prompt = SYSTEM_PROMPT_TEMPLATE.format(workspace=self.workspace)
+        prompt = SYSTEM_PROMPT_TEMPLATE.format(workspace=self.workspace, code_namespace=_code_namespace())
         if self.config.system_prompt:
             prompt += "\n- " + self.config.system_prompt
         notes = self._taca_md_notes()

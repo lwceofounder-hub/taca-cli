@@ -136,7 +136,7 @@ def build_tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="create_project",
-            description=f"Scaffold a new starter project with git init. Templates: {', '.join(TEMPLATES)}.",
+            description=f"Scaffold a new starter project (with a complete .gitignore; NO git init). Templates: {', '.join(TEMPLATES)}.",
             parameters={
                 "type": "object",
                 "properties": {

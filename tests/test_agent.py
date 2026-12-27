@@ -7,6 +7,7 @@ from rich.console import Console
 
 from taca_cli.agent import Agent
 from taca_cli.config import TacaConfig
+from taca_cli.tools import scaffold
 
 
 def _delta(content=None, tool_calls=None):
@@ -1085,6 +1086,25 @@ def test_ledger_pin_rides_at_request_tail_not_in_history(tmp_path):
     assert not any("standing task state" in str(m.get("content") or "") for m in agent.messages)
 
 
+def test_system_prompt_carries_namespace_and_taca_says_rules(tmp_path):
+    """The user's standing conventions ride the system prompt: source under
+    the reverse-domain namespace, commands documented as 'TACA says:'
+    comments — the model must read both before its first action."""
+    ns = scaffold.code_namespace()
+    agent = Agent(TacaConfig(approval_mode="auto", max_turns=5), Console(), workspace=tmp_path)
+    sp = agent.system_prompt()
+    assert f"`{ns}`" in sp                      # namespace rule with the real ns
+    assert "NAMESPACE RULE" in sp
+    assert "TACA says:" in sp and "/* TACA says:" in sp
+    assert "ALL comments" in sp          # every comment in code, any language
+    assert "NO bare comments" in sp
+    assert "TAXONOMY LOCK" in sp                # user-prescribed folder taxonomies
+    assert "sibling" in sp.lower()              # never invent sibling categories
+    assert "GITIGNORE FIRST" in sp              # full .gitignore before commit
+    assert "NO PLACEHOLDER DOCUMENTS" in sp     # compose real text, no stubs
+    assert "Go: go.mod" in sp or "go.mod" in sp  # per-language namespace map
+
+
 def test_taca_md_autoloads_into_system_prompt(tmp_path):
     """TACA.md written by /init (or by hand) becomes boot knowledge: it
     rides in the system prompt, mtime-refreshed, capped at 4000 chars."""
@@ -1308,3 +1328,46 @@ def test_create_project_blocked_on_second_identical_call(tmp_path):
     assert "files_created" in _json.loads(first)
     second = call()
     assert "ALREADY ran" in second
+
+
+def test_nemotron_call_prefix_500_retries_instead_of_dying(tmp_path, monkeypatch):
+    """A 500 "expected 'call:' prefix" (llama.cpp nemotron parser; broken
+    tool-call wrapper) is a tool-parse error: the task must nudge + retry,
+    NOT die with 'Reply stream lost mid-task' (live session 2026-12-27)."""
+    import httpx
+    import openai
+
+    import taca_cli.agent as agent_mod
+    monkeypatch.setattr(agent_mod.time, "sleep", lambda *_: None)
+
+    def make_500():
+        req = httpx.Request("POST", "http://localhost:11434/v1/chat/completions")
+        resp = httpx.Response(500, request=req, text="expected 'call:' prefix")
+        return openai.APIStatusError(
+            "Error code: 500 - {'error': {'message': \"expected 'call:' prefix\"}}",
+            response=resp, body=None,
+        )
+
+    turns = [
+        [FakeEvent(_delta(content="done."))],  # the nudged retry succeeds
+    ]
+    agent = build_agent(tmp_path, turns)
+    agent._ctx_ensured = True
+
+    n = {"i": 0}
+    nudge_snapshot = []
+    def fake_create(selfc, **kwargs):
+        n["i"] += 1
+        if n["i"] == 1:
+            raise make_500()
+        # capture the retry request: the nudge must be in it
+        nudge_snapshot[:] = [str(m.get("content") or "") for m in agent.messages
+                             if m.get("role") == "user"
+                             and "rejected by the server" in str(m.get("content") or "")]
+        return FakeStream(agent.client._turns.pop(0) if agent.client._turns else [])
+
+    monkeypatch.setattr(FakeClient, "create", fake_create)
+    agent.run("build the project")
+    assert n["i"] == 2                     # retried after the 500
+    assert not agent._api_failed           # task survived
+    assert nudge_snapshot and "'call:'" in nudge_snapshot[0]  # server message carried

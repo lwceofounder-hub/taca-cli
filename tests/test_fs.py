@@ -161,3 +161,34 @@ def test_write_real_java_code_still_passes_guard(tmp_path):
 def test_shell_guard_ignores_readme_and_short_files(tmp_path):
     fs.write_file(tmp_path, "README.md", "javac -d bin src/Main.java\n")
     assert (tmp_path / "README.md").is_file()
+
+
+def test_placeholder_document_refused(tmp_path):
+    """User hit 2026-12-27: '500-word Korean essay in GeneralAungSan.txt'
+    produced a one-line DESCRIPTION of the essay. The stub must be refused
+    so the model composes the real content instead."""
+    with pytest.raises(ToolError, match="PLACEHOLDER"):
+        fs.write_file(tmp_path, "GeneralAungSan.txt",
+                      "(Essay content in Korean, approximately 500 words, "
+                      "about General Aung San)")
+    # the same shape with different phrasing
+    with pytest.raises(ToolError, match="PLACEHOLDER"):
+        fs.write_file(tmp_path, "report.txt",
+                      "placeholder for the quarterly report, approximately "
+                      "300 words to follow later")
+    # empty document content is refused too
+    with pytest.raises(ToolError, match="EMPTY document"):
+        fs.write_file(tmp_path, "empty.txt", "  \n \n")
+
+
+def test_real_document_content_still_writes(tmp_path):
+    ok = fs.write_file(tmp_path, "essay.txt",
+                       "에세이 시작\n\n" + "문장입니다. " * 60)
+    assert ok["action"] == "created"
+
+
+def test_binary_document_formats_refused(tmp_path):
+    with pytest.raises(ToolError, match="BINARY document"):
+        fs.write_file(tmp_path, "essay.doc", "text essay content")
+    with pytest.raises(ToolError, match="BINARY document"):
+        fs.write_file(tmp_path, "essay.docx", "text essay content")

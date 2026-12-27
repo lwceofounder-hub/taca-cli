@@ -188,8 +188,62 @@ def _rejects_shell_as_code(path_ext: str, content: str) -> str | None:
         if first not in _BUILD_TOKENS:
             return None
     return (f"Content looks like shell commands, not source code. Run them "
-            f"via run_shell (or document them in the README); write the real "
-            f"{ext[1:] or ext} implementation instead.")
+            f"via run_shell (document them in the README, or — inside a code "
+            f"file — as a 'TACA says:' comment: ALL comments in code files "
+            f"start with '// TACA says: ' or '/* TACA says: ... */'). Write "
+            f"the real {ext[1:] or ext} implementation instead.")
+
+
+# document guards (user hit 2026-12-27): asked for a 500-word Korean essay in
+# GeneralAungSan.txt, the model wrote the ONE-LINE PLACEHOLDER
+# "(Essay content in Korean, approximately 500 words, about General Aung San)"
+# and called the task done. (a) binary document formats can only be written
+# as text → corrupt/empty files; (b) a stub that DESCRIBES the requested
+# document must be refused so the model composes the real content instead.
+_TEXT_DOC_EXTS = (".txt", ".md", ".rst", ".tex", ".csv", ".srt")
+_BINARY_DOC_EXTS = (".doc", ".docx", ".odt", ".ods", ".ppt", ".pptx",
+                    ".xls", ".xlsx", ".pdf")
+_STUB_PAREN = re.compile(
+    r"\(\s*(essay|article|content|summary|description|body|text)\b", re.I)
+_STUB_HINTS = ("placeholder", "approximately", "essay content",
+               "article content", "content of the", "content describing",
+               "describing the", "goes here", "content here", "will be filled",
+               "to be written later")
+
+
+def _rejects_stub_document(path_ext: str, content: str) -> str | None:
+    ext = (path_ext or "").lower()
+    if ext in _BINARY_DOC_EXTS:
+        return ("write_file refused: ." + ext[1:] + " is a BINARY document "
+                "format — writing plain text produces an empty/corrupt file "
+                "no reader can open. Use .txt or .md for documents; if the "
+                "user truly needs the binary format, tell them how you can "
+                "produce it (e.g. a script) and ask.")
+    if ext not in _TEXT_DOC_EXTS:
+        return None
+    text = content or ""
+    if not text.strip():
+        return ("write_file refused: EMPTY document content (the payload was "
+                "likely truncated). Do NOT re-emit an empty write — reissue "
+                "write_file with the real, complete document content.")
+    lowered = text.lower()
+    first = lowered.splitlines()[0].strip()
+    short = len(text) < 400
+    hint = any(h in lowered for h in _STUB_HINTS)
+    words_hint = re.search(r"\b\d+\s*(words|sentences|paragraphs)\b", lowered)
+    paren_hint = bool(_STUB_PAREN.search(lowered))
+    # a first line that is itself a parenthetical description is a stub at
+    # ANY length; short content with placeholders/description parentheticals
+    # also is.
+    first_line_stub = bool(_STUB_PAREN.search(first)) and len(text) < 2000
+    if first_line_stub or (short and (paren_hint or words_hint or hint)):
+        return ("write_file refused: this looks like a PLACEHOLDER describing "
+                f"the requested document, not the document itself ({text.strip()[:90]!r}…). "
+                "Write the REAL full text in THIS call — compose it to the best "
+                "of your ability, at the requested length. Do NOT re-emit the "
+                "placeholder; if the ask is beyond your abilities, tell the "
+                "user that plainly instead of writing a placeholder file.")
+    return None
 
 
 def _deflatten_code(path_ext: str, content: str) -> str:
@@ -225,6 +279,9 @@ def write_file(
     shell_guard = _rejects_shell_as_code(p.suffix.lower(), content or "")
     if shell_guard:
         raise ToolError(shell_guard)
+    stub_guard = _rejects_stub_document(p.suffix.lower(), content)
+    if stub_guard:
+        raise ToolError(stub_guard)
     content = _deflatten_code(p.suffix.lower(), content or "")
     if not content.strip() and p.suffix.lower() in _BRACED_EXTS:
         # empty write to a CODE file: the model's tool-call content was
