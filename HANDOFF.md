@@ -561,3 +561,27 @@ taca-cli; the generic fixes that came out of the same session STAY:
    gpt-oss turns if stalls persist; the CPR leak could also be fixed at the
    source (PT renderer) someday — the scrubber is the pragmatic stopgap.
 
+11. **Prescribed-taxonomy enforcement — plan → place → per-write check
+    (2026-12-27, pushed)** — the GoF run dropped 10 BEHAVIORAL patterns
+    into creational/ (no path was invalid, so nothing flagged it: the
+    model just reused its first folder prefix across a batch). Now:
+    - `_parse_taxonomy` (agent.py): mechanically extracts ANY prescribed
+      folder taxonomy from the task prompt ('into N main folders: A, B,
+      and C' — Capitalized names only; works for arch-layers, go, vue,
+      whatever; GoF-agnostic). Trailing 'and X' handled ('Handlers,
+      Services, and Repositories' → 3 names).
+    - task_taxonomy rides with the task (run() sets it; /continue keeps
+      it; a fresh non-taxonomic ask clears it) and injects a
+      separation-of-concerns PLAN directive (restate item→folder mapping
+      BEFORE the first write; check dir↔content on every write).
+    - Generic stamp layer: EVERY write_file/edit_file result carries a
+      `taxonomy` line — prescribed folders + the folder the file actually
+      landed in (or a 'NONE of them' warning) → drift is visible per write
+      and the model self-corrects. ANY stack/language.
+    - Audit layer (dormant unless the taxonomy IS the canonical GoF trio):
+      `_taxonomy_violation` hard-REFUSES a known GoF pattern written into
+      the wrong category before any approval/execution (creational/
+      observer → 'observer is a BEHAVIORAL GoF pattern …').
+    Tests: parse (arbitrary names, guards), violation (trio-only audit,
+    dormant for other taxonomies), run() set/clear + plan injection,
+    stamp/violation on _execute_tool_call. Suite 188 green.

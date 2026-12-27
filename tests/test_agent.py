@@ -1371,3 +1371,76 @@ def test_nemotron_call_prefix_500_retries_instead_of_dying(tmp_path, monkeypatch
     assert n["i"] == 2                     # retried after the 500
     assert not agent._api_failed           # task survived
     assert nudge_snapshot and "'call:'" in nudge_snapshot[0]  # server message carried
+
+
+# ---------------- prescribed-taxonomy enforcement (generic, any stack) ------
+
+def test_parse_taxonomy_accepts_any_names_any_case():
+    from taca_cli.agent import _parse_taxonomy
+    prompt = ("Organize the existing project into three main folders: "
+              "Creational, Structural, and Behavioral. Create a dedicated "
+              "subfolder for each pattern.")
+    assert _parse_taxonomy(prompt) == ["Creational", "Structural", "Behavioral"]
+    # non-GoF taxonomy in ANY language's ask
+    assert _parse_taxonomy("Organize the go service into main folders: "
+                           "Handlers, Services, and Repositories.") == \
+                           ["Handlers", "Services", "Repositories"]
+    # no taxonomy named → None
+    assert _parse_taxonomy("write the utils module") is None
+    # lowercase lists don't count (false-positive guard)
+    assert _parse_taxonomy("standard folders: src, tests, docs") is None
+
+
+def test_taxonomy_violation_audits_only_the_gof_trio():
+    from taca_cli.agent import _taxonomy_violation, _parse_taxonomy
+    taxo = _parse_taxonomy("into three main folders: Creational, Structural, "
+                           "and Behavioral")
+    bad = "proj/src/io/github/x/creational/observer/ObserverDemo.java"
+    good = "proj/src/io/github/x/behavioral/observer/ObserverDemoDemo.java"
+    assert bad and _taxonomy_violation(taxo, bad)
+    assert "behavioral" in _taxonomy_violation(taxo, bad)
+    assert _taxonomy_violation(taxo, good) is None
+    # the audit layer stays DORMANT for any other taxonomy — other projects,
+    # other languages, arbitrary folder sets: only the note layer applies
+    assert _taxonomy_violation(["Handlers", "Services"], bad) is None
+
+
+def test_run_sets_and_clears_task_taxonomy(tmp_path):
+    """Any future project in any language: the parse is per-task; a resume
+    keeps it, a fresh non-taxonomic ask clears it."""
+    agent = build_agent(tmp_path, [[FakeEvent(_delta(content="done."))]])
+    agent.run("Go service. Organize into main folders: Handlers, Services, "
+              "and Repositories.")
+    assert agent.task_taxonomy == ["Handlers", "Services", "Repositories"]
+    # the separation-of-concerns plan directive rides with the task
+    assert any("item→folder" in str(m.get("content") or "")
+               for m in agent.messages if m.get("role") == "user")
+    agent2 = build_agent(tmp_path, [[FakeEvent(_delta(content="done."))]])
+    agent2.run("just write a README file")
+    assert agent2.task_taxonomy is None
+
+
+def test_write_results_stamped_with_taxonomy_check(tmp_path):
+    """Every write gets the prescribed folders + where it landed — the drift
+    catch: the model sees it and can self-correct on the next turn."""
+    agent = build_agent(tmp_path, [])
+    agent.task_taxonomy = ["Creational", "Structural", "Behavioral"]
+    # valid placement → the result carries the taxonomy check line
+    call = {"function": {"name": "write_file", "arguments": json.dumps(
+        {"path": "proj/src/behavioral/observer/ObserverDemo.java",
+         "content": "// TACA says: demo\npublic class ObserverDemo { }"})}}
+    result = json.loads(agent._execute_tool_call(call))
+    assert "taxonomy check" in result["taxonomy"]
+    assert "Creational, Structural, Behavioral" in result["taxonomy"]
+    assert "This file sits in 'Behavioral'" in result["taxonomy"]
+    # KNOWN drift (observer under creational) → refused before any write
+    call_drift = {"function": {"name": "write_file", "arguments": json.dumps(
+        {"path": "proj/src/creational/observer/ObserverDemo.java",
+         "content": "// TACA says: demo\npublic class ObserverDemo { }"})}}
+    refused = json.loads(agent._execute_tool_call(call_drift))
+    assert "error" in refused and "BEHAVIORAL" in refused["error"]
+    # a path outside any prescribed folder gets the placement warning
+    call2 = {"function": {"name": "write_file", "arguments": json.dumps(
+        {"path": "proj/readme.txt", "content": "notes"})}}
+    result2 = json.loads(agent._execute_tool_call(call2))
+    assert "NONE of them" in result2["taxonomy"]

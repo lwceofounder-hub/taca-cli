@@ -57,6 +57,100 @@ def _is_tool_parse_error(text: str) -> bool:
     return any(tok in lowered for tok in _TOOL_PARSE_ERROR_TOKENS)
 
 
+def _parse_taxonomy(text: str) -> list[str] | None:
+    """Prescribed folder taxonomies the user names in the task prompt, e.g.
+    "Organize the project into three main folders: Creational, Structural,
+    and Behavioral" → ["Creational", "Structural", "Behavioral"]. Only
+    Capitalized multi-name lists directly after 'folders:' count — keeps
+    false positives low. None when the prompt prescribes no taxonomy."""
+    if not text:
+        return None
+    for m in re.finditer(r"(?:main\s+)?folders?\s*:\s*([^\n.]+)", text, re.I):
+        body = re.sub(r"\b(?:and|or)\b", ",", m.group(1), flags=re.I)
+        names = re.split(r"\s*,\s*|\s*/\s*", body)
+        names = [n.strip(" .-&") for n in names if n and n.strip(" .-&")]
+        names = [n for n in names
+                 if 0 < len(n.split()) <= 2 and n[0].isupper()]
+        if len(names) >= 2:
+            return names[:8]
+    return None
+
+
+def _taxonomy_note(taxonomy: list[str], path: str) -> str | None:
+    """One-line check line stamped onto each write result while a taxonomy is
+    prescribed (the creational-drift bug: behavioral patterns written into
+    creational/ were never in-path-invalid, so nothing flagged them)."""
+    lowered = (path or "").lower()
+    hit = next((c for c in taxonomy if c.lower() in lowered), None)
+    if hit:
+        return ("taxonomy check: prescribed folders = [" + ", ".join(taxonomy)
+                + "]. This file sits in '" + hit + "' — VERIFY the content "
+                "belongs to that category, not merely that the path reused "
+                "the previous file's folder.")
+    return ("taxonomy check: prescribed folders = [" + ", ".join(taxonomy)
+            + "] — this path contains NONE of them; place the file in its "
+              "prescribed category folder unless it truly sits outside "
+              "(e.g. Main.java).")
+
+
+# The canonical GoF-23 classification is FIXED knowledge — when the user
+# prescribes exactly this trio as the taxonomy, taca can mechanically audit
+# placements (the 2026-12-27 run wrote 10 behavioral patterns into
+# creational/ and passed every path check).
+_GOF_23 = {
+    "creational": ("abstractfactory", "builder", "factorymethod",
+                   "prototype", "singleton"),
+    "structural": ("adapter", "bridge", "composite", "decorator",
+                   "facade", "flyweight", "proxy"),
+    "behavioral": ("chainofresponsibility", "command", "interpreter",
+                   "iterator", "mediator", "memento", "observer",
+                   "state", "strategy", "templatemethod", "visitor"),
+}
+_GOF_BY_PATTERN = {name: cat for cat, names in _GOF_23.items() for name in names}
+
+
+def _is_gof_trio(taxonomy: list[str]) -> bool:
+    return {c.lower() for c in (taxonomy or [])} == set(_GOF_23)
+
+
+def _strip_pattern_suffix(seg: str) -> str:
+    core = seg
+    for suf in ("patternexample", "pattern", "example", "demo"):
+        while core.endswith(suf) and len(core) > len(suf):
+            core = core[:-len(suf)]
+    return core
+
+
+def _taxonomy_violation(taxonomy: list[str], path: str) -> str | None:
+    """Hard audit for the GoF-23 trio: a KNOWN pattern name inside the wrong
+    prescribed category folder is refused before the write happens."""
+    if not _is_gof_trio(taxonomy):
+        return None
+    lowered = (path or "").lower()
+    segs = [re.sub(r"[^a-z0-9]", "", s) for s in lowered.split("/")]
+    cats_found = {c for c in segs if c in _GOF_23}
+    if len(cats_found) != 1:
+        return None  # no/ambiguous category in path → the note layer nudges
+    cat = next(iter(cats_found))
+    for seg in segs:
+        if seg == cat:
+            continue
+        core = _strip_pattern_suffix(seg)
+        name = next((n for n in _GOF_BY_PATTERN if core == n
+                     or (len(n) >= 6 and core.startswith(n)
+                         and len(core) <= len(n) + 18)), None)
+        if name:
+            other = _GOF_BY_PATTERN[name]
+            if other != cat:
+                return (f"taxonomy violation: '{name}' is one of the "
+                        f"{other.upper()} GoF patterns — it must NOT live "
+                        f"under '{cat}'. Write THIS file inside "
+                        f"the {other} category folder instead "
+                        f"(.../{other}/{name}/), with the package/imports adjusted, "
+                        f"do not just rename the path.")
+    return None
+
+
 def _error_trace(message: str) -> None:
     """Record task failures/give-ups into the per-run debug log file."""
     from .debuglog import dlog
@@ -292,11 +386,16 @@ Binary document formats (.doc/.docx/.pdf/.odt) cannot be written as text — \
 use .txt or .md instead.
 - TAXONOMY LOCK: when the user prescribes a folder taxonomy (e.g. "organize \
 into Creational, Structural, Behavioral — a dedicated subfolder per pattern"), \
-restate it FIRST as the full list of category folders and the full list of \
-items each must contain, then place EVERY file under exactly one prescribed \
-category folder. NEVER invent a sibling of the prescribed category folders \
-(e.g. `src/designpatterns/iter/` when the user said Iterator belongs in \
-Behavioral) — a mislocated file is a failure even if it compiles there. \
+restate it FIRST as the full list of category folders AND the mapping of \
+every item → its category (pattern → category for a GoF ask; module → layer \
+for an architecture ask), THEN write files. Check the category on EVERY \
+single write_file call — never reuse the previous call's folder prefix; \
+batch writing is where mis-categorization drifts in (a behavioral item \
+written into creational/). NEVER invent a sibling of the prescribed category \
+folders (e.g. `src/designpatterns/iter/` when Iterator belongs in Behavioral) \
+— a mislocated file is a failure even if it compiles there. taca stamps \
+every write result with a taxonomy-check line and audits the placement: \
+read it and self-correct immediately when the category is wrong. \
 Before declaring the task done, verify placement once: list the tree \
 (map_project) and relocate any stray into its prescribed folder via run_shell \
 (`mv` + fix its package/import lines in the same step).
@@ -514,6 +613,7 @@ class Agent:
         self._nudge_index: int | None = None
         self.user_constraints: list[str] = []  # standing requirements from the user's own asks
         self.user_prompts: list[str] = []     # every user task prompt this session (verbatim-ish)
+        self.task_taxonomy: list[str] | None = None  # prescribed folder taxonomy of the ACTIVE task
         self._last_parse_error: str | None = None
         self._ctx_ensured = False
         self._ctx_ensuring = False
@@ -572,6 +672,26 @@ class Agent:
         self.cancel_requested.clear()
         self.messages.append({"role": "user", "content": user_input})
         self._absorb_user_constraints(user_input)
+        taxo = _parse_taxonomy(user_input)
+        if taxo:
+            self.task_taxonomy = taxo
+            self.messages.append({
+                "role": "user",
+                "content": (
+                    "Separation of concerns — BEFORE the first write, restate "
+                    "this task's folder taxonomy as a complete item→folder "
+                    "mapping (one line per item, e.g. 'Observer → "
+                    "Behavioral/'). THEN place every file into the folder its "
+                    "item was mapped to. On EVERY write_file call, check that "
+                    "the parent directory name RELATES to the content being "
+                    "created — reusing the previous file's folder without "
+                    "re-checking is a failure. Prescribed folders: ["
+                    + ", ".join(taxo) + "]."),
+            })
+        elif user_input.strip().lower().startswith("continue the paused task"):
+            pass  # /continue on an existing task: keep the task's taxonomy
+        else:
+            self.task_taxonomy = None  # a fresh, non-taxonomic ask
         self.user_prompts.append(user_input.strip()[:4000])
         if len(self.user_prompts) > 20:
             self.user_prompts.pop(0)
@@ -1708,6 +1828,17 @@ class Agent:
                 self.console.print("  [yellow]read shortcut redirected to the code tools[/yellow]")
                 return json.dumps({"error": note})
         auto_done = False  # /auto outside-write escalation handled this call
+        taxonomy = getattr(self, "task_taxonomy", None)
+        if taxonomy and spec.name == "write_file":
+            # prescribed-taxonomy audit BEFORE any approval/execution: a
+            # known GoF pattern in the wrong category is refused outright
+            # (never even previews), so the model re-places it.
+            viol = _taxonomy_violation(
+                taxonomy, str(json.loads(raw_args or "{}").get("path", "")))
+            if viol:
+                from .debuglog import dlog as _dl
+                _dl("agent", "taxonomy violation refused: %s" % viol)
+                return json.dumps({"error": viol})
         if spec.name == "run_shell" and self.approval == "auto":
             # nobody previews commands in auto mode — enforce workspace-only
             # writes (in ask mode the user explicitly approves the preview).
@@ -1774,6 +1905,15 @@ class Agent:
                 self._verified_build = True
                 from .debuglog import dlog as _dl
                 _dl("agent", "verified_build satisfied by: %s" % command[:80])
+        # prescribed-taxonomy check stamp (ALL stacks: the note is generic,
+        # the audit layer is the only domain-specific part and stays dormant
+        # unless the user's taxonomy IS the GoF trio)
+        taxonomy = getattr(self, "task_taxonomy", None)
+        if (taxonomy and isinstance(result, dict) and "error" not in result
+                and spec.name in ("write_file", "edit_file")):
+            note = _taxonomy_note(taxonomy, str(result.get("path", "")))
+            if note:
+                result["taxonomy"] = note
         rendered = json.dumps(result, indent=2, default=str)
         self._print_tool_output(rendered, name=name)
         from .debuglog import dlog
