@@ -36,7 +36,7 @@ Then follow the **Setup** section below to pull the model.
 | `map_project` | compact symbol index of the workspace (signatures only) — the one call that answers "what is this project / where does X live" on big repos |
 | `write_file` | create/overwrite a file (shows a unified diff first) |
 | `edit_file` | exact-string replacement (shows a unified diff first) |
-| `create_project` | scaffold `python-cli`, `fastapi`, `node-ts`, `rust`, `java`, `csharp` (console), `csharp-lib` (class library), or `csharp-xunit` (+ `git init`) |
+| `create_project` | scaffold `python-cli`, `fastapi`, `node-ts`, `rust`, `java`, `csharp` (console), `csharp-lib` (class library), or `csharp-xunit` — each with a complete stack-aware `.gitignore` (OS/editor junk, env/log files, dependency caches, build artifacts) and source namespaced under `io.github.<user>` (Java: `src/<ns>/...`, C#: namespaced, npm-scoped for Node/Vue, author metadata for Rust/Python). **Never runs `git init`** — the user drives git |
 | `scan_errors` | run available toolchains (`ruff`/`mypy`, `tsc --noEmit`, `cargo check`, `go vet`, Python compile) and normalize diagnostics to `file:line:col: message` |
 | `run_shell` | run a shell command with its cwd jailed to the workspace; installed toolchains (e.g. `~/.dotnet*`) are auto-exposed, approval panels show a plain-English summary of what the command does plus the files it writes |
 | `web_search` / `fetch_url` | search (`ddgs`; or Tavily/Brave via `TAVILY_API_KEY` / `BRAVE_API_KEY`) and read a URL |
@@ -154,7 +154,8 @@ REPL commands:
   autosave, resumable with `/continue` after a relaunch)
 - Keyboard: `Esc Esc` resets the prompt box · `/model <TAB>` completes
   server model names · drag the log to copy (Alt+M switches to native
-  selection)
+  selection) · **↑/↓ rewrite the prompt field from your submitted-prompt
+  stack** (newest first; past the newest, your draft returns; repeats collapse)
 
 Approval model: in the default `ask` mode, every write, edit, scaffold, and shell command shows a preview (diff, or the command) and opens an arrow-key menu:
 
@@ -177,6 +178,15 @@ Approval model: in the default `ask` mode, every write, edit, scaffold, and shel
 Typing while a task works queues the message (`✓ queued: …`) and runs it right after; `/exit` (or Ctrl+D) always quits instantly, whatever is running. `--yes` or `/auto` skips confirmations entirely.
 
 While a task runs, a `⣽ working… 00:01:23` footer counts elapsed time live, and each finished task prints its total as `⏱ 00:01:23`.
+
+**Lightweight UI, complete transcript** — the on-screen log re-renders on
+every keystroke; past 250k characters it clears itself with the notice
+`Clear text automatically to lightweight in cli.` while every line streams
+(ANSI-free) to the per-session transcript
+`~/.taca/history/HH-mm-ssss-cli-history.txt` (PC local time in the name) —
+so a crash mid-task still leaves the whole session on disk. Base URLs and
+API keys are never shown in the UI (they live only in `~/.taca/config.json`)
+.
 
 **Reliability during long tasks** — taca keeps the model moving instead of freezing:
 - model calls carry a 90s timeout; a wedged server trips a **non-streaming
