@@ -585,3 +585,12 @@ taca-cli; the generic fixes that came out of the same session STAY:
     Tests: parse (arbitrary names, guards), violation (trio-only audit,
     dormant for other taxonomies), run() set/clear + plan injection,
     stamp/violation on _execute_tool_call. Suite 188 green.
+12. **Stale-install incident (2026-12-27 17:47 run)** — the user's taca ran
+    the INSTALLED snapshot (my 13:55 installer test repointed ~/.local/bin
+    before the taxonomy commits existed) → old binary, no gate → behavioral
+    patterns landed in Creational again. Both fixed + documented:
+    installed snapshot updated from main (taxonomy gate verified loading),
+    symlink convention noted — after dev commits always run
+    `bash install.sh update` so the running binary matches main.
+    The model itself relocates pre-existing stray patterns on the next run
+    (ONE PROJECT PER TASK + taxonomy verify step: mv + package fixups).
