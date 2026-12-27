@@ -27,6 +27,52 @@ die()  { printf '\033[1;31m✘ %s\033[0m\n' "$*" >&2; exit 1; }
 
 command_exists() { command -v "$1" >/dev/null 2>&1; }
 
+# ---------- make the installed command reachable in NEW shells ----------
+# macOS/Windows-fresh $HOME does NOT have ~/.local/bin on PATH; a warn-only
+# message scrolls past and the user is left with "command not found" in
+# every terminal (reported 2026-12-27). Wire it into the rc file instead —
+# idempotent markered block, removed by uninstall.
+path_wired_for_taca() {
+  [ -f "$1" ] && grep -q '# >>> taca-cli >>>' "$1" && grep -q "$BIN_DIR" "$1"
+}
+
+ensure_path_wired() {
+  local rc shell
+  shell="$(basename "${SHELL:-/bin/zsh}")"
+  case "$shell" in
+    zsh)  rc="$HOME/.zshrc" ;;
+    fish) rc="$HOME/.config/fish/config.fish" ;;
+    bash) if [ -f "$HOME/.bash_profile" ]; then rc="$HOME/.bash_profile"; else rc="$HOME/.bashrc"; fi ;;
+    *)    rc="$HOME/.profile" ;;
+  esac
+  if path_wired_for_taca "$rc"; then
+    ok "PATH already wired for taca ($rc)"
+    return 0
+  fi
+  if echo "$PATH" | tr ':' '\n' | grep -qx "$BIN_DIR"; then
+    ok "PATH ready — taca is callable"
+    return 0
+  fi
+  mkdir -p "$(dirname "$rc")"
+  if [ "$shell" = "fish" ]; then
+    {
+      echo ""
+      echo "# >>> taca-cli >>>"
+      echo "fish_add_path -g \"$BIN_DIR\""
+      echo "# <<< taca-cli <<<"
+    } >> "$rc"
+  else
+    {
+      echo ""
+      echo "# >>> taca-cli >>>"
+      echo "export PATH=\"$BIN_DIR:\$PATH\""
+      echo "# <<< taca-cli <<<"
+    } >> "$rc"
+  fi
+  ok "PATH wired into $rc"
+  warn "Run  source $rc  (or open a NEW terminal) so 'taca' resolves in this one"
+}
+
 # ---------- pick a Python >= 3.9 (3.11+ preferred; runtime code is 3.9-compatible) ----------
 pick_python() {
   local candidate
@@ -99,10 +145,7 @@ install_taca() {
   ln -sf "$INSTALL_DIR/.venv/bin/taca" "$BIN_DIR/taca"
   ok "Symlinked $BIN_DIR/taca"
 
-  if ! command_exists taca && ! echo "$PATH" | tr ':' '\n' | grep -qx "$BIN_DIR"; then
-    warn "$BIN_DIR is not on your PATH — add this to your shell profile:"
-    warn "    export PATH=\"$BIN_DIR:\$PATH\""
-  fi
+  ensure_path_wired
 
   if ! command_exists ollama; then
     warn "Ollama not found. taca needs an OpenAI-compatible server:"
@@ -117,6 +160,11 @@ install_taca() {
   msg "Installed $VERSION"
   echo "    command:   $BIN_DIR/taca"
   echo "    directory: $INSTALL_DIR"
+  if ! command_exists taca; then
+    warn "This shell can't resolve 'taca' yet."
+    warn "Open a new terminal, or run:  source  your shell's rc file"
+    warn "Until then, the full path works:  $BIN_DIR/taca"
+  fi
   echo
   echo "  Start:   cd your-project && taca"
   echo "  Try:     taca \"fix the failing build in tests/\""
@@ -127,6 +175,16 @@ uninstall_taca() {
   msg "Uninstalling taca-cli"
   [ -e "$INSTALL_DIR" ] && rm -rf "$INSTALL_DIR" && ok "Removed $INSTALL_DIR"
   [ -L "$BIN_DIR/taca" ] && rm -f "$BIN_DIR/taca" && ok "Removed $BIN_DIR/taca"
+  # remove the markered PATH block the installer added
+  for rc in "$HOME/.zshrc" "$HOME/.zprofile" "$HOME/.bashrc" \
+            "$HOME/.bash_profile" "$HOME/.profile" \
+            "$HOME/.config/fish/config.fish"; do
+    if [ -f "$rc" ] && grep -q '# >>> taca-cli >>>' "$rc"; then
+      awk 'BEGIN{skip=0} /# >>> taca-cli >>>/{skip=1; next}
+           /# <<< taca-cli <<</{skip=0; next} skip==0{print}' "$rc" > "$rc.tmp" \
+        && mv "$rc.tmp" "$rc" && ok "Removed PATH block from $rc"
+    fi
+  done
   [ -e "$HOME/.taca" ] && warn "Left your config & saved sessions in ~/.taca (delete manually if you want)"
   ok "Done"
 }
