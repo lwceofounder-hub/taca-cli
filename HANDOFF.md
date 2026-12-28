@@ -729,3 +729,5 @@ taca-cli; the generic fixes that came out of the same session STAY:
     d) NEW tests/test_windows_boot.py = tripwire (no bare POSIX-signal
        tuple, platform-gated spawn/liveness) + local sanity for the
        handler install. Suite 233 green (--forked), config checksum clean.
+    CONFIRMED (2026-12-28, user's real Windows box): after e9946a0 the
+    downloaded installer works — `taca` boots on native Windows.
