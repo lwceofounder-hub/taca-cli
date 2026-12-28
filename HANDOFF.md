@@ -713,3 +713,19 @@ taca-cli; the generic fixes that came out of the same session STAY:
     ollama guidance/one-liner/TACA-says, and both update modes clear the
     stale install — every future installer change must land in BOTH twins
     in the same commit or the suite fails.
+18. **Windows boot crash: signal.SIGHUP (2026-12-28, user-reported)** — real
+    Windows run died in cli main() before the REPL:
+    "AttributeError: module 'signal' has no attribute 'SIGHUP'" at
+    _install_death_handlers — the tuple (signal.SIGTERM, signal.SIGHUP) was
+    evaluated BEFORE the try that caught AttributeError. Fixes:
+    a) cli.py death handlers now getattr each signal name at loop time
+       (SIGTERM/SIGHUP; missing names skipped — Windows has SIGTERM only).
+    b) _start_unload_watchdog's subprocess.Popen no longer uses
+       start_new_session=True unconditionally (POSIX-only): on os.name=='nt'
+       it spawns with CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS.
+    c) watchdog._parent_alive: on Windows uses OpenProcess(0x1000) +
+       GetExitCodeProcess (STILL_ACTIVE!=259) instead of os.kill(pid, 0)
+       (undocumented existence probe there); POSIX path unchanged.
+    d) NEW tests/test_windows_boot.py = tripwire (no bare POSIX-signal
+       tuple, platform-gated spawn/liveness) + local sanity for the
+       handler install. Suite 233 green (--forked), config checksum clean.

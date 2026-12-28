@@ -1889,13 +1889,21 @@ def _start_unload_watchdog(agent: Agent, config: TacaConfig) -> None:
         return
     src_dir = Path(__import__("taca_cli").__file__).resolve().parent.parent
     env = {**os.environ, "PYTHONPATH": str(src_dir)}
+    if os.name == "nt":
+        # TACA says: start_new_session is POSIX-only — on Windows spawn fully
+        # detached instead (DETACHED_PROCESS + a new process group is the twin
+        # semantics: the watchdog survives the console closing).
+        creation = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
+    else:
+        creation = 0
     with open(os.devnull, "wb") as devnull:
         subprocess.Popen(  # noqa: S603 - fixed argv, no shell
             [sys.executable, "-m", "taca_cli.watchdog", str(os.getpid()), agent.model, config.base_url],
             env=env,
             stdout=devnull,
             stderr=devnull,
-            start_new_session=True,
+            creationflags=creation,
+            start_new_session=(os.name != "nt"),
         )
 
 
@@ -1906,10 +1914,18 @@ def _install_death_handlers(agent: Agent) -> None:
         agent.unload_model()
         os._exit(0)
 
-    for sig in (signal.SIGTERM, signal.SIGHUP):
+    # TACA says: SIGHUP exists on POSIX only — Windows has just SIGTERM
+    # (live 2026-12-28 Windows crash: `taca` died in main() with
+    # "module 'signal' has no attribute 'SIGHUP'" because the tuple was
+    # evaluated BEFORE the try below). getattr each name at loop time so a
+    # missing signal is skipped, never a crash at startup.
+    for name in ("SIGTERM", "SIGHUP"):
+        sig = getattr(signal, name, None)
+        if sig is None:
+            continue
         try:
             signal.signal(sig, handler)
-        except (ValueError, OSError, AttributeError):
+        except (OSError, ValueError):
             pass
 
 

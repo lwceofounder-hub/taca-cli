@@ -18,6 +18,23 @@ POLL_SECONDS = 1.0
 
 
 def _parent_alive(pid: int) -> bool:
+    if os.name == "nt":
+        # TACA says: os.kill(pid, 0) is not a documented existence probe on
+        # Windows — OpenProcess + GetExitCodeProcess is unambiguous and runs
+        # the same poll loop without touching the parent process.
+        import ctypes
+
+        k32 = ctypes.windll.kernel32
+        h = k32.OpenProcess(0x1000, 0, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return False
+        try:
+            code = ctypes.c_ulong()
+            if not k32.GetExitCodeProcess(h, ctypes.byref(code)):
+                return False
+            return code.value != 259  # STILL_ACTIVE
+        finally:
+            k32.CloseHandle(h)
     try:
         os.kill(pid, 0)
         return True
