@@ -657,4 +657,16 @@ taca-cli; the generic fixes that came out of the same session STAY:
     section now states `irm | iex` is PowerShell-only (cmd.exe users hit
     "'irm' is not recognized") and documents the curl +
     `powershell -ExecutionPolicy Bypass -File` path. install.sh was never
-    affected (bash quoting keeps the quotes intact).
+    affected (bash quoting keeps the quotes intact). Note: install.sh was
+    accidentally overwritten twice by chat-snippet extraction during this
+    fix and was restored verbatim, then verified with a full sandboxed
+    end-to-end install (isolated HOME, exit 0, "Installed taca 0.1.0").
+16. **cmd.exe bootstrap (2026-12-27, taca-cli.cmd, pushed 331df22)** — new
+    root-level batch file for shells with no irm/iex: it fetches
+    taca-cli.ps1 itself (curl.exe first, TLS 1.2 Invoke-WebRequest
+    fallback for pre-1803 Windows), prefers a sibling taca-cli.ps1 in repo
+    checkouts, runs it with `-NoProfile -ExecutionPolicy Bypass` (run-
+    scoped, policy untouched) and propagates its exit code. Stored CRLF +
+    ASCII-only so cmd parses it deterministically. README Windows section
+    documents `taca-cli.cmd [update|uninstall|help]`. Full pytest suite
+    re-verified green (forked, 222 tests, exit 0) after these changes.
