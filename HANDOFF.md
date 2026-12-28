@@ -642,3 +642,19 @@ taca-cli; the generic fixes that came out of the same session STAY:
     draft the field held; empty stack → default caret arrows. Approvals
     keep their own ↑/↓ menu (filter). push_prompt_stack /
     prompt_stack_nav module-level; on_accept records; 20 cli tests green.
+15. **Windows installer crash fixed (2026-12-27, taca-cli.ps1)** — two bugs hit
+    on a real PS 5.1 install: (a) the version probe
+    `-c 'print("%d.%d" % (...))'` died with a Python SyntaxError because
+    PS 5.1 strips embedded double quotes when building a native command line;
+    replaced with a quote-free payload
+    (`-c 'import platform; print(platform.python_version())'`) — verified: no
+    native-call payload in the file carries embedded `"` anymore.
+    (b) pip self-upgrade ran through the `pip.exe` shim, which pip 25+ refuses
+    ("ERROR: To modify pip, please run: python.exe -m pip install ...") and the
+    script printed "[+] pip upgraded" without checking $LASTEXITCODE; now it
+    drives pip via the venv's `python.exe -m pip` (POSIX: `bin/python`) and
+    degrades to a warning if the self-upgrade fails. Also: README's Windows
+    section now states `irm | iex` is PowerShell-only (cmd.exe users hit
+    "'irm' is not recognized") and documents the curl +
+    `powershell -ExecutionPolicy Bypass -File` path. install.sh was never
+    affected (bash quoting keeps the quotes intact).

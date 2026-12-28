@@ -32,7 +32,11 @@ Then follow the **Setup** section below to pull the model.
 
 `taca-cli.ps1` in the repo root is the PowerShell twin of `install.sh` — same
 flow (fetch → venv → pip → PATH), Windows-native. Run the one-liner in
-**PowerShell** (`Win` key → type `powershell` → Enter):
+**PowerShell** (`Win` key → type `powershell` → Enter). It will NOT work in
+cmd.exe: `irm` and `iex` are PowerShell cmdlets, and cmd reports
+`'irm' is not recognized as an internal or external command`. In cmd, use
+curl instead (Windows 10+ ships it) to download the script, then run it from
+PowerShell:
 
 ```powershell
 irm https://raw.githubusercontent.com/lwceofounder-hub/taca-cli/main/taca-cli.ps1 | iex
@@ -46,6 +50,11 @@ irm https://raw.githubusercontent.com/lwceofounder-hub/taca-cli/main/taca-cli.ps
 .\taca-cli.ps1 update     # re-fetch the latest code from GitHub
 .\taca-cli.ps1 uninstall  # remove everything it installed
 .\taca-cli.ps1 -Help      # usage
+```
+
+```cmd
+curl -fsSL https://raw.githubusercontent.com/lwceofounder-hub/taca-cli/main/taca-cli.ps1 -o taca-cli.ps1
+powershell -ExecutionPolicy Bypass -File taca-cli.ps1
 ```
 
 What it does on Windows: picks a Python ≥ 3.9 (`py` launcher, then `python`),

@@ -298,26 +298,44 @@ function Install-Taca {
         Invoke-Py -m venv $VenvDir
         if ($LASTEXITCODE -ne 0) { Die "python -m venv failed ($script:PyExe)" }
 
-        $pipExe = Join-Path $VenvDir "$VenvToolDir\pip.exe"
-        if (-not (Test-Path $pipExe)) {
-            # TACA says: POSIX venvs (installing from a Mac/Linux dev box) have bin/pip3, no .exe
-            $pipAlt = Join-Path $VenvDir "$VenvToolDir\pip3"
-            if (Test-Path $pipAlt) { $pipExe = $pipAlt }
-            else { Die "pip not found at $pipExe - the venv build is broken" }
+        # TACA says: drive pip through the venv's python (-m pip), never through the
+        # TACA says: pip.exe shim - pip 25+ refuses to modify itself when launched as
+        # TACA says: the shim ("ERROR: To modify pip, please run the following command:
+        # TACA says: python.exe -m pip install ..."), which aborted the upgrade step.
+        $VenvPy = Join-Path $VenvDir "$VenvToolDir\python.exe"
+        if (-not (Test-Path $VenvPy)) {
+            # TACA says: POSIX venvs (dev-box smoke tests on Mac/Linux) have bin/python, no .exe
+            $VenvPyAlt = Join-Path $VenvDir "$VenvToolDir/python"
+            if (Test-Path $VenvPyAlt) { $VenvPy = $VenvPyAlt }
+            else { Die "venv python not found at $VenvPy - the venv build is broken" }
         }
 
-        & $pipExe install --quiet --upgrade pip
-        Ok 'pip upgraded'
+        & $VenvPy -m pip install --quiet --upgrade pip
+        if ($LASTEXITCODE -eq 0) {
+            Ok 'pip upgraded'
+        }
+        else {
+            # TACA says: the bundled pip still installs the package fine - carry on
+            Warn 'pip self-upgrade failed - continuing with the bundled pip'
+        }
 
         $pipArgs = @('install', '--quiet', '--ignore-requires-python')
-        $pyVer = & $script:PyExe -c 'import sys; print("%d.%d" % (sys.version_info[0], sys.version_info[1]))'
+        # TACA says: quote-free payload - PS 5.1 strips embedded double quotes when it
+        # TACA says: builds a native command line, which turned print("%d.%d" % ...)
+        # TACA says: into print(%d.%d % ...) and crashed the probe with a SyntaxError.
+        # TACA says: platform.python_version() needs no quotes, commas or % at all.
+        $pyVer = [string](Invoke-Py -c 'import platform; print(platform.python_version())' | Select-Object -First 1)
+        if (-not $pyVer) {
+            Die "could not read the Python version from $script:PyExe"
+        }
         if ($pyVer -match '^3\.9') {
             # TACA says: Python < 3.10: transitive deps have dropped 3.9 at runtime;
-            # TACA says: constraints/py39.txt pins the last known-good matrix
-            $pipArgs += @('--constraint', (Join-Path $tmp 'taca-cli\constraints\py39.txt'))
+            # TACA says: constraints/py39.txt pins the last known-good matrix.
+            # TACA says: forward slashes join fine on both Windows and POSIX.
+            $pipArgs += @('--constraint', (Join-Path (Join-Path $tmp 'taca-cli') 'constraints/py39.txt'))
             Ok 'Python 3.9 detected - using proven dependency matrix (constraints/py39.txt)'
         }
-        & $pipExe @pipArgs (Join-Path $tmp 'taca-cli')
+        & $VenvPy -m pip @pipArgs (Join-Path $tmp 'taca-cli')
         if ($LASTEXITCODE -ne 0) { Die 'pip install failed' }
         Ok 'Package installed'
         Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
