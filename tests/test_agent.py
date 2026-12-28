@@ -653,6 +653,51 @@ def test_queued_messages_run_in_task_chain(tmp_path):
     assert agent.messages[-1]["content"] == "second done"
 
 
+def test_queue_prompt_flag_frames_as_previous_task_addition(tmp_path):
+    """/queue-prompt while nothing ran: the ask is combined with the PREVIOUS
+    task (the re-think framing), never a disconnected new task; on a fresh
+    session it runs like plain typing."""
+    from taca_cli import cli as cli_mod
+
+    # previous task exists (a finished one: user_prompts is non-empty)
+    turns = [[FakeEvent(_delta(content="rethought and done"))]]
+    agent = build_agent(tmp_path, turns)
+    agent.user_prompts.append("build the thing")  # a finished previous task
+    exited = cli_mod.run_task_chain(agent, agent.config, "and add readme",
+                                    queued_prompt=True)
+    assert not exited
+    first_user = next(m["content"] for m in agent.messages
+                      if m.get("role") == "user")
+    assert "re-think the task from" in first_user
+    assert "and add readme" in first_user
+    assert "finished right now" in first_user
+
+    # fresh session (no previous task): plain prompt, no framing
+    turns = [[FakeEvent(_delta(content="ok"))]]
+    agent2 = build_agent(tmp_path / "fresh", turns)
+    agent2.user_prompts.clear()
+    exited = cli_mod.run_task_chain(agent2, agent2.config, "start the app",
+                                    queued_prompt=True)
+    assert not exited
+    first2 = next(m["content"] for m in agent2.messages
+                  if m.get("role") == "user")
+    assert first2 == "start the app"  # no /queue-prompt framing on fresh
+
+
+def test_run_accepts_custom_combined_note_string(tmp_path):
+    """run() with a framing string uses it verbatim (the /queue-prompt
+    note); combined=True still stamps the while-running note."""
+    turns = [[FakeEvent(_delta(content="done"))]]
+    agent = build_agent(tmp_path, turns)
+    agent.user_prompts.append("earlier task")
+    before = len(agent.messages)
+    agent.run("extra ask", combined=agent._QUEUE_PROMPT_NOTE)
+    added = [m for m in agent.messages[before:] if m.get("role") == "user"]
+    assert any("current state on disk" in str(m.get("content") or "")
+               and "extra ask" in str(m.get("content") or "")
+               for m in added)
+
+
 def test_chain_keeps_queue_when_paused(tmp_path):
     from taca_cli import cli as cli_mod
 
@@ -1383,7 +1428,10 @@ def test_streamed_call_runs_and_file_appears(tmp_path, monkeypatch):
                           '{"command": "echo hi > o.txt"}}',
                  tool_calls=[])
         return NS(choices=[NS(message=msg, finish_reason="stop")])
-    FakeClient.create = fake_create
+    # patch (not plain assignment): a plain class mutation leaked into every
+    # later test and made test_task_run_audits_missing_planned_items fail
+    # in full-suite runs (monkeypatch restores the original create)
+    monkeypatch.setattr(FakeClient, "create", fake_create)
     agent.client = FakeClient([[FakeEvent(_delta(tool_calls=[
         _tc(0, call_id="w0", name="write_file",
             arguments='{"path": "m.cs", "content": "class M{}"}'),

@@ -710,14 +710,32 @@ class Agent:
         "for the user instead."
     )
 
-    def run(self, user_input: str, combined: bool = False) -> None:
+    # /queue-prompt <prompt> typed AFTER the task finished: the ask did not
+    # land in the running queue, so it rides in combined with the previous
+    # task instead, and the model rethinks from the finished state.
+    _QUEUE_PROMPT_NOTE = (
+        "(submitted right after the task above finished) {text}\n\n"
+        "The user sent this via /queue-prompt once the task above was done: "
+        "treat it as added to the PREVIOUS context — re-think the task from "
+        "what is finished right now (files written, steps verified, current "
+        "state on disk) and continue only the remaining work. Never redo "
+        "finished steps. If it contradicts what has already been done or the "
+        "right approach is genuinely ambiguous, do NOT change direction "
+        "silently: stop there and answer with one short question for the "
+        "user instead."
+    )
+
+    def run(self, user_input: str, combined: bool | str = False) -> None:
         """Run one user request to completion (multi-turn tool loop).
 
         combined=True: the input was queued while the previous task ran.
         It is framed as an addition to that task — one combined context
         (still the task's taxonomy, constraints stay absorbed) — and the
         model is told to stop with a question for the user rather than
-        silently change direction when the addition is ambiguous."""
+        silently change direction when the addition is ambiguous.
+        A custom string is a caller-supplied framing (the /queue-prompt
+        note: re-think the finished task from its current state).
+        """
         self._denied = False
         self._continuations = 0
         self._saw_tool_turn = False
@@ -728,7 +746,8 @@ class Agent:
         self.cancel_requested.clear()
         original = user_input
         if combined:
-            user_input = self._COMBINED_NOTE.format(text=user_input)
+            user_input = (self._COMBINED_NOTE if combined is True
+                          else combined).format(text=user_input)
         self.messages.append({"role": "user", "content": user_input})
         self._absorb_user_constraints(original)
         taxo = _parse_taxonomy(original)
@@ -2270,17 +2289,6 @@ class Agent:
             for m in self.messages
         )
 
-    def _maybe_compact(self) -> None:
-        """Auto-compaction: summarize history when it nears the context budget.
-        55% (not 75): models stall / EOS on long turn-by-turn histories well
-        before the overflow zone — turns 30-45 with ~12k chars was the stall
-        band (run-20261224-212713.log); compaction keeps the working set small."""
-        if not self.config.auto_compact:
-            return
-        budget = self._token_budget_chars()
-        if self._size() > int(budget * 0.55):
-            self.compact()
-
     # -- CTXL: machine-only conversation ledger -------------------------------
     # History is compressed into dense single-letter records (state, not
     # prose). Output size depends on TASK STATE, not history volume, so it
@@ -2341,14 +2349,6 @@ class Agent:
             and all(ln.split("|", 1)[0] in cls._LEDGER_TAGS for ln in lines)
             and any(ln.startswith(("G|", "X|", "N|")) for ln in lines)
         )
-
-    def _ledger_request(self, repair: bool = False) -> dict:
-        nudge = (
-            "\nYour previous reply broke the format. Resend it as ledger "
-            "records only (tag|data lines, tags G X N A E K), nothing else."
-            if repair else ""
-        )
-        return {"role": "user", "content": self._LEDGER_PROMPT + nudge}
 
     @staticmethod
     def _strip_fences(text: str) -> str:

@@ -145,6 +145,13 @@ REPL commands:
   app (manifest-based; the live log lands in `~/.taca/launch/<project>.log`)
 - `/command <shell>` — run a shell command directly, no model involved
   (e.g. `/command java -version`), safe to type mid-task
+- `/queue` — show the prompts queued behind the running task · `/queue clear`
+  discard them all · `/queue poll` discard one at a time, newest first
+  (LIFO) — all three apply instantly, even mid-task or mid-approval
+- `/queue-prompt <prompt>` — add a prompt to the running task's queue;
+  when nothing is running the ask can't be queued anywhere, so it runs
+  immediately combined with the previous finished task — the model
+  re-thinks from what is done right now and continues only what's left
 - `/session <name>` — save the conversation now (with a name → named
   snapshot; without → overwrites the autosave)
 - `/context <8k|16k|32k|64k>` — set the model context window

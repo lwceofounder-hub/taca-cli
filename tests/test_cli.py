@@ -195,6 +195,47 @@ def test_uninstall_refuses_a_dev_checkout(tmp_path, monkeypatch):
     assert dev.exists()                      # the source tree is untouched
 
 
+def test_queue_slash_clear_poll_show(tmp_path):
+    """'queue' works from _handle_slash: bare shows, clear drops all, poll
+    discards the NEWEST first (LIFO)."""
+    from collections import deque
+    from rich.console import Console
+    from taca_cli import cli as cl
+    agent = SimpleNamespace(console=None, _queue=deque(["first", "second", "third"]))
+
+    console = Console(file=StringIO(), force_terminal=True, width=200)
+    agent.console = console
+    assert cl._handle_slash(agent, SimpleNamespace(), "/queue", console=console) is False
+    show = Ansi_scrub(console.file.getvalue())
+    assert "Queue (3)" in show and "third" in show
+    assert list(agent._queue) == ["first", "second", "third"]  # show never mutates
+
+    console = Console(file=StringIO(), force_terminal=True, width=200)
+    agent.console = console
+    assert cl._handle_slash(agent, SimpleNamespace(), "/queue poll", console=console) is False
+    poll = Ansi_scrub(console.file.getvalue())
+    assert "third" in poll                       # LIFO: newest popped first
+    assert list(agent._queue) == ["first", "second"]
+
+    console = Console(file=StringIO(), force_terminal=True, width=200)
+    agent.console = console
+    assert cl._handle_slash(agent, SimpleNamespace(), "/queue clear", console=console) is False
+    assert list(agent._queue) == []
+    clear = Ansi_scrub(console.file.getvalue())
+    assert "2 queued message(s) discarded" in clear
+
+    # empty queue: poll/clear stay safe, no crash
+    assert cl._handle_slash(agent, SimpleNamespace(), "/queue poll", console=console) is False
+    assert cl._handle_slash(agent, SimpleNamespace(), "/queue clear", console=console) is False
+
+
+def test_queue_slash_is_instant():
+    """The queue command applies mid-task and mid-approval (never queued
+    behind the task it manipulates)."""
+    from taca_cli.cli import INSTANT_SLASH
+    assert "/queue" in INSTANT_SLASH
+
+
 def test_handle_slash_uninstall_noop_without_confirm():
     from io import StringIO
     from types import SimpleNamespace

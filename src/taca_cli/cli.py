@@ -167,6 +167,8 @@ SLASH_COMMANDS = {
     "/reset": "reset ALL settings to defaults (model, base URL, API key, …)",
     "/auto": "enable auto-approval of destructive actions",
     "/ask": "require confirmation again",
+    "/queue [clear|poll]": "show queued messages · clear drops all · poll discards one (newest first)",
+    "/queue-prompt <prompt>": "add a prompt to the running task's queue; when nothing is running it combines with the previous task (re-thinks from the finished state)",
     "/continue": "resume a paused task (declined action or used turn budget)",
     "/init": "analyze the project and write TACA.md (auto-loads each boot)",
     "/launch": "build + run the current project's app (detached, log: ~/.taca/launch/)",
@@ -182,7 +184,7 @@ SLASH_COMMANDS = {
     "/tools": "list tools",
     "/about": "who built taca — creator, photo, links (/about github|coffee opens one)",
     "/github": "open the creator's github page",
-    "/coffee": "open the creator's Buy me a coffee page",
+    "/coffee": "show the Buy me a coffee QR to scan (· /coffee link opens it)",
     "/exit": "quit (Ctrl+D also works)",
 }
 # Slash commands that may block (model calls); they run in the worker too.
@@ -190,7 +192,8 @@ WORKER_SLASH = {"/continue", "/compact", "/init", "/model", "/models"}
 # Slash commands that are safe to apply the instant they're typed, even while
 # a task runs or an approval is pending (they don't touch the conversation).
 INSTANT_SLASH = {"/auto", "/ask", "/help", "/tools", "/launch", "/command",
-                 "/base-url", "/api", "/reset", "/about", "/github", "/coffee"}
+                 "/base-url", "/api", "/reset", "/about", "/github", "/coffee",
+                 "/queue"}
 
 
 class SlashCompleter(Completer):
@@ -513,7 +516,8 @@ def run_command_cmd(agent: Agent, command: str, console) -> None:
     console.print(f"[dim]exit {result['exit_code']}{note}[/dim]")
 
 
-def run_task_chain(agent: Agent, config: TacaConfig, text: str, console=None) -> bool:
+def run_task_chain(agent: Agent, config: TacaConfig, text: str, console=None,
+                   queued_prompt: bool = False) -> bool:
     """Run a task, then everything queued behind it. True => tell caller to exit.
 
     Slash commands in the queue are executed inline; paused tasks (declined
@@ -522,6 +526,10 @@ def run_task_chain(agent: Agent, config: TacaConfig, text: str, console=None) ->
     one context, no disconnected follow-up — and when the model needs the
     user to settle an ambiguity it stops to ask first (like Claude Code),
     freezing the rest of the queue until the answer lands.
+
+    queued_prompt=True: the first item came from /queue-prompt while nothing
+    was running — combine it with the previous task (the model re-thinks
+    from what is finished) instead of starting a disconnected new task.
     """
     console = console or agent.console
     exit_flag = False
@@ -537,7 +545,14 @@ def run_task_chain(agent: Agent, config: TacaConfig, text: str, console=None) ->
                 text = agent.pop_queued()
                 continue
             if not agent.busy:
-                agent.run(text, combined=ran_task)
+                if queued_prompt:
+                    queued_prompt = False
+                    # a previous task must exist for the re-think framing;
+                    # a fresh session just runs the prompt like plain typing
+                    agent.run(text, combined=(agent._QUEUE_PROMPT_NOTE
+                                              if agent.user_prompts else False))
+                else:
+                    agent.run(text, combined=ran_task)
                 _idle_unload(agent, config)
             ran_task = True
             if agent.awaiting_continue:
@@ -699,8 +714,6 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
     )
     input_buffer.on_text_changed += scrub_leaked_sequences
 
-    input_buffer.on_text_changed += scrub_leaked_sequences
-
     def on_accept(buffer) -> None:
         user_input = buffer.document.text.strip()
         buffer.reset()
@@ -753,6 +766,43 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
                 target=lambda: run_command_cmd(agent, command, sink_console),
                 daemon=True,
             )
+            thread.start()
+            return
+        if cmd == "/queue-prompt":
+            # add a prompt to the task's queue; when NOTHING is running the
+            # ask can't be queued anywhere — run it NOW, framed as an
+            # addition to the previous finished task (re-think from the
+            # current state), never as a disconnected new task
+            parts = user_input.split(maxsplit=1)
+            if len(parts) < 2 or not parts[1].strip():
+                sink_console.print("[yellow]Usage: /queue-prompt <prompt>[/yellow]")
+                return
+            arg = parts[1].strip()
+            if is_busy() or agent._approval_pending is not None \
+                    or agent.awaiting_continue:
+                # mid-task, at the approval menu, or a paused task: the
+                # prompt rides the queue and takes the task's context later
+                agent.queue_input(arg)
+                sink_console.print(
+                    f"[cyan]{SPKR_MARKER}[/cyan] {escape(arg)} "
+                    "[dim](queued — continues the running task's context)[/dim]"
+                )
+                return
+            sink_console.print(
+                f"[cyan]{SPKR_MARKER}[/cyan] {escape(arg)} "
+                "[dim](queue-prompt nothing is running — combined with the "
+                "previous task; the model re-thinks from what is finished)[/dim]"
+            )
+
+            def _queue_prompt_run():
+                try:
+                    state["exit"] = run_task_chain(agent, config, text=arg,
+                                                   console=sink_console,
+                                                   queued_prompt=True) or state["exit"]
+                except Exception as exc:
+                    from .agent import _error_trace
+                    _error_trace("worker crashed: %r" % (exc,))
+            thread = threading.Thread(target=_queue_prompt_run, daemon=True)
             thread.start()
             return
         if pending is not None:
@@ -975,14 +1025,7 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
         if hi:
             try:
                 _frags = list(to_formatted_text(ANSI(t)))
-                result = _apply_selection(_frags, hi)
-                try:
-                    import json as _json
-                    dump = [(f[0], f[1]) for f in _frags]
-                    open(os.path.expanduser("~/.taca/frags-dump.json"), "w").write(_json.dumps({"span": hi, "frags": dump}))
-                except Exception:
-                    pass
-                return result
+                return _apply_selection(_frags, hi)
             except Exception as exc:
                 _mouse_trace("apply FAILED %r" % (exc,))
                 pass
@@ -1460,6 +1503,38 @@ def _handle_slash(agent: Agent, config: TacaConfig, line: str, console=None) -> 
     parts = line.split(maxsplit=1)
     command, argument = parts[0].lower(), (parts[1].strip() if len(parts) > 1 else "")
 
+    if command == "/queue":
+        # queue ops are instant and safe mid-task / mid-approval: they only
+        # touch the pending-queue deque, never the conversation
+        sub = argument.strip().lower()
+        if sub in ("clear", "c"):
+            n = len(agent._queue)
+            agent._queue.clear()
+            console.print(
+                f"[green]Queue cleared — {n} queued message(s) discarded.[/green]"
+                if n else "[cyan]Queue is already empty.[/cyan]")
+        elif sub == "poll":
+            if agent._queue:
+                item = str(agent._queue.pop())  # LIFO: the newest queued first
+                left = len(agent._queue)
+                console.print(f"[green]Popped newest queued message:[/green] "
+                              f"{escape(item)}")
+                console.print(f"[dim]{left} message(s) still queued.[/dim]"
+                              if left else "[dim]Queue is now empty.[/dim]")
+            else:
+                console.print("[cyan]Queue is empty — nothing to poll.[/cyan]")
+        else:
+            if agent._queue:
+                console.print(f"[cyan]Queue ({len(agent._queue)}):[/cyan]")
+                # newest first — the order /queue poll pops them
+                for i, item in enumerate(reversed(agent._queue), 1):
+                    console.print(f"  {i}. {escape(str(item))}")
+            else:
+                console.print("[cyan]Queue is empty.[/cyan]")
+            console.print("[dim]Usage: /queue clear — drop all · "
+                          "/queue poll — discard one (newest first)[/dim]")
+        return False
+
     if command == "/turn":
         value = argument.strip()
         if value.isdigit():
@@ -1494,7 +1569,16 @@ def _handle_slash(agent: Agent, config: TacaConfig, line: str, console=None) -> 
         console.print("[dim]%s[/dim]" % open_link("github"))
         return False
     if command == "/coffee":
-        from .about import open_link
+        # TACA says: the QR card lands in the terminal FIRST, then the browser;
+        # TACA says: `/coffee link` skips the art and opens the page directly
+        from .about import open_coffee, open_link, print_coffee
+        if argument.strip().lower() in ("link", "open", "url", "browser"):
+            console.print("[green]Opening the creator's Buy me a coffee…[/green]")
+            console.print("[dim]%s[/dim]" % open_coffee())
+            return False
+        if print_coffee(console):
+            console.print("[dim]scan the QR above · %s[/dim]" % open_link("coffee"))
+            return False
         console.print("[green]Opening the creator's Buy me a coffee…[/green]")
         console.print("[dim]%s[/dim]" % open_link("coffee"))
         return False

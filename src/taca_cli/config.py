@@ -43,10 +43,12 @@ class TacaConfig:
 
     def save(self, path: Path | str | None = None) -> None:
         """Persist the current configuration to ~/.taca/config.json."""
-        from dataclasses import asdict
         path = Path(path) if path else config_path()
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(asdict(self), indent=2), encoding="utf-8")
+        path.write_text(
+            json.dumps({f.name: getattr(self, f.name) for f in fields(self)}, indent=2) + "\n",
+            encoding="utf-8",
+        )
 
     @classmethod
     def from_file(cls, path: Path | str | None = None) -> "TacaConfig":
@@ -84,11 +86,3 @@ class TacaConfig:
             self.max_context_chars = max(10_000, int(self.max_context_chars))
         except (TypeError, ValueError):
             self.max_context_chars = 160_000
-
-    def save(self, path: Path | str | None = None) -> None:
-        path = Path(path) if path else config_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(
-            json.dumps({f.name: getattr(self, f.name) for f in fields(self)}, indent=2) + "\n",
-            encoding="utf-8",
-        )
