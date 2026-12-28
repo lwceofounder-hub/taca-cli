@@ -90,7 +90,9 @@ def test_tool_loop_reads_file_and_finishes(tmp_path):
     assert payload["content"].endswith("hello from note")
 
     roles = [m["role"] for m in agent.messages]
-    assert roles == ["system", "user", "user", "assistant", "tool", "assistant"]
+    # the ANSWER-ONLY directive rides with question asks ('what does note.txt
+    # say?'); read-only tools still run in answer-only mode
+    assert roles == ["system", "user", "user", "user", "assistant", "tool", "assistant"]
     assert agent.client.calls[1]["stream"] is True
     assert agent.client.calls[1]["tools"]
 
@@ -1651,3 +1653,113 @@ def test_base_url_strips_pasted_invoke_suffix(tmp_path, monkeypatch):
     # plain correct URL passes untouched
     agent.set_base_url("https://api.vultrinference.com/v1")
     assert agent.config.base_url == "https://api.vultrinference.com/v1"
+
+
+# -- answer-only asks (live 2026-12-28: "have you pushed to git?" queued
+# mid-task answered AND then edit_file + `git push origin main` on its own)
+
+def test_informational_question_detection():
+    from taca_cli.agent import _is_informational_question as q
+    assert q("have you pushed to git?")
+    # "build" reads as a work verb here ('did the build pass?') — the
+    # detector stays conservative and lets normal task handling take over
+    assert not q("did the build pass?")
+    # noun form of a work verb does not defeat detection ("pushed"/"written")
+    assert q("was the change written to disk?")
+    assert q("is it done?")
+    assert q("what does note.txt say?")
+    # work requests are never answer-only
+    assert not q("write the essay into notes.txt")
+    assert not q("can you run the tests?")
+    assert not q("fix the build")
+    assert not q("organize into three main folders: A, B, and C")
+    assert not q("is it done")            # no '?' — old behavior
+    assert not q("")                       # empty
+    assert not q("x" * 300 + "?")          # too long to trust
+
+
+def test_answer_only_ask_refuses_write_tools(tmp_path):
+    """A pure question must end in an answer: write-class tool calls are
+    refused with a redirect (no execution, no approval dialog), and the
+    task finishes with the model's text answer."""
+    (tmp_path / "keep.txt").write_text("original")
+    turns = [
+        # turn 1: the model answers... and chains an edit + a push anyway
+        [
+            FakeEvent(_delta(content="Yes — everything is on origin/main.")),
+            FakeEvent(_delta(tool_calls=[
+                _tc(0, call_id="c1", name="edit_file",
+                    arguments=json.dumps({"path": "keep.txt",
+                                          "old_string": "original",
+                                          "new_string": "tampered"})),
+                _tc(1, call_id="c2", name="run_shell",
+                    arguments=json.dumps({"command": "git push origin main"})),
+            ])),
+        ],
+        # turn 2: the redirect lands — plain answer, no tools
+        [FakeEvent(_delta(content="Right: yes, it was pushed earlier."))],
+        # turn 3 (unused if turn 2 ends the run) — kept harmless
+        [FakeEvent(_delta(content="ok"))],
+        [FakeEvent(_delta(content="ok"))],
+        [FakeEvent(_delta(content="ok"))],
+        [FakeEvent(_delta(content="ok"))],
+        [FakeEvent(_delta(content="ok"))],
+        [FakeEvent(_delta(content="ok"))],
+        [FakeEvent(_delta(content="ok"))],
+    ]
+    agent = build_agent(tmp_path, turns)
+    agent.run("have you pushed to git?")
+
+    assert (tmp_path / "keep.txt").read_text() == "original"
+    tool_msgs = [m for m in agent.messages if m.get("role") == "tool"]
+    assert len(tool_msgs) == 2
+    for msg in tool_msgs:
+        assert "QUESTION, not a work request" in msg["content"]
+    # the task finished on the answer turn, budget not burned
+    assert agent.client._turns != []
+    # a work ask is unaffected: read-only tools run as before (covered by
+    # test_tool_loop_reads_file_and_finishes)
+    assert agent.task_question is True
+
+
+def test_work_ask_still_executes_tools(tmp_path):
+    """The answer-only guard must NOT fire for genuine work asks."""
+    (tmp_path / "keep.txt").write_text("original")
+    turns = [
+        [
+            FakeEvent(_delta(tool_calls=[
+                _tc(0, call_id="c1", name="edit_file",
+                    arguments=json.dumps({"path": "keep.txt",
+                                          "old_string": "original",
+                                          "new_string": "updated"})),
+            ])),
+        ],
+        [FakeEvent(_delta(content="done — keep.txt updated"))],
+    ]
+    agent = build_agent(tmp_path, turns)
+    agent.run("please update keep.txt")
+    assert (tmp_path / "keep.txt").read_text() == "updated"
+    assert agent.task_question is False
+    assert agent._wrote_files is True
+
+
+def test_combined_question_gets_question_framing(tmp_path):
+    """A question QUEUED while a task ran is framed as an answer-only ask,
+    never as 'part of the current effort' (the 2026-12-28 git-push chain)."""
+    turns = [[FakeEvent(_delta(content="Yes, on origin/main."))]]
+    agent = build_agent(tmp_path, turns)
+    agent.run("have you pushed to git?", combined=True)
+    first = agent.messages[1]  # after the system message
+    assert first["role"] == "user"
+    assert "QUESTION about the current effort, not additional work" in first["content"]
+    # and the answer-only directive rides with it
+    directives = [str(m.get("content") or "") for m in agent.messages[1:]
+                  if m.get("role") == "user" and "ANSWER-ONLY" in str(m.get("content") or "")]
+    assert directives
+
+
+def test_system_prompt_carries_answer_only_rule(tmp_path):
+    from taca_cli.agent import system_prompt_for
+    prompt = system_prompt_for(str(tmp_path))
+    assert "QUESTIONS ARE NOT TASKS" in prompt
+    assert "ZERO tool calls" in prompt

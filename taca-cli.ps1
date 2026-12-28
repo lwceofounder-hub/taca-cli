@@ -293,6 +293,21 @@ function Install-Taca {
         }
         Ok "Using $script:PyExe"
 
+        # TACA says: parity with install.sh's `rm -rf $INSTALL_DIR`. Without it,
+        # `update` is a NO-OP on Windows: the old venv survives, pip sees
+        # 'taca-cli 0.1.0 already satisfied' and never copies the new code over.
+        # Every install/update rebuilds from scratch (a running taca locks the
+        # venv, so that is the one state we refuse to fight).
+        if (Test-Path $InstallDir) {
+            try {
+                Remove-Item -Recurse -Force $InstallDir -ErrorAction Stop
+                Ok "Cleared the previous install ($InstallDir)"
+            }
+            catch {
+                Die "Could not clear the previous install - a running taca is holding file(s) in $InstallDir. Close every taca session and re-run."
+            }
+        }
+
         Msg 'Building virtualenv'
         New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
         Invoke-Py -m venv $VenvDir

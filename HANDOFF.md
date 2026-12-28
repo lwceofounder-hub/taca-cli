@@ -670,3 +670,46 @@ taca-cli; the generic fixes that came out of the same session STAY:
     ASCII-only so cmd parses it deterministically. README Windows section
     documents `taca-cli.cmd [update|uninstall|help]`. Full pytest suite
     re-verified green (forked, 222 tests, exit 0) after these changes.
+17. **Yes/no questions were triggering tools + Windows-updates parity
+    (2026-12-28, uncommitted)** — user complaint in the live 19:15 session:
+    queued "have you pushed to git?" (answer-only ask) got the
+    task-continuation combined framing (_COMBINED_NOTE: "treat it as part
+    of the current effort") → the model answered AND then edit_file'd
+    HANDOFF.md + queued `git add && commit && git push origin main` on its
+    own. Fixes, mirrored by tests (suite 229 green, --forked):
+    a) `_is_informational_question(agent.py)` — conservative detector:
+       '?'-terminated, ≤240 chars, NO whole-word work verb
+       (make/create/write/edit/fix/add/install/build/run/delete/commit/
+       push/...). Word-boundary matching keeps noun/past forms out ("have
+       you pushed?" still detects; "can you run the tests?" does not).
+    b) run() sets `task_question` per ask; question asks inject the
+       ANSWER-ONLY directive message (ZERO tool calls, don't check, don't
+       back the answer); a queued/combo question is framed with the new
+       _QUESTION_COMBINED_NOTE (question ABOUT the effort, not part OF it).
+    c) Tool-loop guard: in answer-only mode write_file/edit_file/
+       create_project/run_shell calls are REFUSED before execution or any
+       approval dialog — tool result = refusal redirect ("give the direct
+       answer as plain text; if an action is truly needed, END your reply
+       and tell the user to request it as work"); dim on-screen line
+       `answer-only ask — <tool> refused`. Read-only tools (read_file/
+       grep/list_dir/map_project) still allowed.
+    d) SYSTEM_PROMPT gained "QUESTIONS ARE NOT TASKS" (answer in ONE short
+       reply, ZERO tool calls).
+    Tests: test_informational_question_detection,
+    test_answer_only_ask_refuses_write_tools, test_work_ask_still_executes_tools,
+    test_combined_question_gets_question_framing,
+    test_system_prompt_carries_answer_only_rule (+ roles update in
+    test_tool_loop_reads_file_and_finishes).
+    Windows parity (user rule 2026-12-28: "whenever the taca-cli for mac is
+    updated, it gets update in ps file, too"): REAL bug found —
+    taca-cli.ps1's Install-Taca never cleared a previous $InstallDir, so
+    `update` was a pip NO-OP on Windows (old venv survives → "taca-cli
+    0.1.0 already satisfied" → new code never copied; install.sh rm -rf's
+    first, so Mac updates worked). Now ps1 clears the previous install
+    after the fetch+python pick succeed (running taca locking the venv →
+    clean Die "close every taca session"). NEW tests/test_installers.py =
+    parity tripwire: PARITY_MARKERS assert install.sh and taca-cli.ps1
+    agree on repo/modes/py39 handling/constraints matrix/PATH marker/
+    ollama guidance/one-liner/TACA-says, and both update modes clear the
+    stale install — every future installer change must land in BOTH twins
+    in the same commit or the suite fails.

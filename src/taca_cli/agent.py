@@ -57,6 +57,28 @@ def _is_tool_parse_error(text: str) -> bool:
     return any(tok in lowered for tok in _TOOL_PARSE_ERROR_TOKENS)
 
 
+# work verbs: their presence (as whole words) means the ask REQUESTS an
+# action, so the question detector must stay out of the way. Word-boundary
+# matching keeps past/noun forms out ("have you pushed to git?" does NOT
+# contain the verb "push"; "was it written?" does not contain "write").
+_QUESTION_WORK_VERBS = re.compile(
+    r"\b(make|create|write|edit|fix|add|install|build|run|delete|remove|"
+    r"commit|push|update|implement|generate|refactor|convert|scaffold|"
+    r"organize|setup|set up|test)\b", re.I)
+
+
+def _is_informational_question(text: str) -> bool:
+    """A pure question the user asks for an ANSWER to ("did you push to
+    git?", "is it done?") — not a work request. Conservative by design:
+    only '?'-terminated asks that carry no work verb count; anything that
+    also requests action falls through and runs as a normal task. None of
+    taca's slash-commands reach it (they are dispatched earlier)."""
+    t = (text or "").strip()
+    if not t or len(t) > 240 or not t.endswith("?"):
+        return False
+    return not _QUESTION_WORK_VERBS.search(t)
+
+
 def _parse_taxonomy(text: str) -> list[str] | None:
     """Prescribed folder taxonomies the user names in the task prompt, e.g.
     "Organize the project into three main folders: Creational, Structural,
@@ -448,6 +470,12 @@ dependency and cache dirs (e.g. go, node_modules/, .bundle/), plus \
 DECISION: never run `git init`, `git commit`, or `git push` on your own \
 initiative — hand-built projects get their files and a .gitignore only; \
 the user starts (or resumes) git themselves.
+- QUESTIONS ARE NOT TASKS: when the user's message only ASKS something (yes/no, \
+status, "did you…?", "have you…?", "is it done?"), reply with the direct answer \
+in ONE short reply and ZERO tool calls — from what this conversation already \
+shows. A question asks for an ANSWER, never work: do not write, edit, scaffold, \
+commit, push, or run anything "to make sure" or to back up an answer. If you \
+don't know the answer, say so and stop.
 - If the user asks to RUN/START/LAUNCH/TEST the app, tell them exactly one \
 thing: type `/launch`. taca then builds and runs the project's app itself \
 (better than improvised shell commands). Improvising a launch command is a failure.
@@ -653,6 +681,7 @@ class Agent:
         self.user_constraints: list[str] = []  # standing requirements from the user's own asks
         self.user_prompts: list[str] = []     # every user task prompt this session (verbatim-ish)
         self.task_taxonomy: list[str] | None = None  # prescribed folder taxonomy of the ACTIVE task
+        self.task_question: bool = False  # the ACTIVE ask is answer-only (a pure question)
         self.task_item_map: dict | None = None       # captured PLAN mapping (item -> folder)
         self._last_parse_error: str | None = None
         self._ctx_ensured = False
@@ -710,6 +739,18 @@ class Agent:
         "for the user instead."
     )
 
+    # A queued QUESTION (live 2026-12-28: "have you pushed to git?" queued
+    # mid-task got the task-continuation framing — the model answered AND
+    # then edit_file + `git push` on its own). A question about the effort
+    # is not part OF the effort: it must be framed as an answer-only ask.
+    _QUESTION_COMBINED_NOTE = (
+        "(queued while the task above was running) {text}\n\n"
+        "The user typed this WHILE the task above was running: it is a "
+        "QUESTION about the current effort, not additional work. Answer it "
+        "directly in one short reply from what the conversation already "
+        "shows — do NOT continue the task, change any file, or run anything."
+    )
+
     # /queue-prompt <prompt> typed AFTER the task finished: the ask did not
     # land in the running queue, so it rides in combined with the previous
     # task instead, and the model rethinks from the finished state.
@@ -745,9 +786,16 @@ class Agent:
         self._started_at = time.monotonic()
         self.cancel_requested.clear()
         original = user_input
+        question_ask = _is_informational_question(original)
+        self.task_question = question_ask  # answer-only mode for THIS ask
         if combined:
-            user_input = (self._COMBINED_NOTE if combined is True
-                          else combined).format(text=user_input)
+            if question_ask:
+                # a question overrides the task-continuation framing: it is
+                # an ask ABOUT the effort, not a push to continue it
+                user_input = self._QUESTION_COMBINED_NOTE.format(text=original)
+            else:
+                user_input = (self._COMBINED_NOTE if combined is True
+                              else combined).format(text=user_input)
         self.messages.append({"role": "user", "content": user_input})
         self._absorb_user_constraints(original)
         taxo = _parse_taxonomy(original)
@@ -771,6 +819,18 @@ class Agent:
         else:
             self.task_taxonomy = None  # a fresh, non-taxonomic ask
             self.task_item_map = None  # ...and its captured plan
+        if question_ask:
+            self.messages.append({
+                "role": "user",
+                "content": (
+                    "ANSWER-ONLY — the last message is a QUESTION, not a work "
+                    "request. Reply with the direct answer from what this "
+                    "conversation already shows, in one short reply: ZERO tool "
+                    "calls. Do not write, edit, scaffold, commit, push, or run "
+                    "anything to check or to back the answer — taca refuses "
+                    "write-class tools for answer-only asks. If you do not "
+                    "know the answer, say so and stop."),
+            })
         self.user_prompts.append(original.strip()[:4000])
         if len(self.user_prompts) > 20:
             self.user_prompts.pop(0)
@@ -1085,9 +1145,35 @@ class Agent:
                     self._saw_tool_turn = True
                     for call in tool_calls:
                         fn = call.get("function", {})
-                        if fn.get("name") in ("write_file", "edit_file", "create_project"):
-                            self._wrote_files = True
-                        result = self._execute_tool_call(call)
+                        _name = fn.get("name")
+                        if (getattr(self, "task_question", False)
+                                and _name in ("write_file", "edit_file",
+                                              "create_project", "run_shell")):
+                            # ANSWER-ONLY ask: the model answered a question
+                            # and then chained write-class tools anyway (live
+                            # 2026-12-28 — "have you pushed to git?" queued a
+                            # mid-task edit_file + git push). No execution, no
+                            # approval dialog: a refusal the model can act on.
+                            from .debuglog import dlog as _dl
+                            _dl("tool", "answer-only ask: %s refused" % _name)
+                            self.console.print(
+                                "[dim]answer-only ask — %s refused "
+                                "(questions get answers, not actions)[/dim]"
+                                % escape(_name or "?"))
+                            result = json.dumps({
+                                "error": (
+                                    "REFUSED: the user's last message is a "
+                                    "QUESTION, not a work request. Give the "
+                                    "direct answer as plain text with NO tool "
+                                    "calls — do not retry tools. If an action "
+                                    "is truly needed, END your reply and tell "
+                                    "the user to request it as work."),
+                            })
+                        else:
+                            if fn.get("name") in ("write_file", "edit_file",
+                                                  "create_project"):
+                                self._wrote_files = True
+                            result = self._execute_tool_call(call)
                         self.messages.append({
                             "role": "tool",
                             "tool_call_id": call["id"],
