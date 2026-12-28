@@ -76,7 +76,7 @@ download-and-run variant above (`Get-ExecutionPolicy -Scope CurrentUser` →
 | `scan_errors` | run available toolchains (`ruff`/`mypy`, `tsc --noEmit`, `cargo check`, `go vet`, Python compile) and normalize diagnostics to `file:line:col: message` |
 | `run_shell` | run a shell command with its cwd jailed to the workspace; installed toolchains (e.g. `~/.dotnet*`) are auto-exposed, approval panels show a plain-English summary of what the command does plus the files it writes |
 | `web_search` / `fetch_url` | search (`ddgs`; or Tavily/Brave via `TAVILY_API_KEY` / `BRAVE_API_KEY`) and read a URL |
-| `install.ps1` (Windows installer) | `taca-cli.ps1` in the repo root — the PowerShell twin of `install.sh` (see Install) |
+| `taca-cli.ps1` (Windows installer) | repo root — the PowerShell twin of `install.sh` (see Install) |
 
 All paths are jailed to the current workspace — traversal (`../`) and symlink escapes are rejected.
 
