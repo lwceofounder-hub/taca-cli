@@ -4,6 +4,8 @@
 
 ## Install
 
+### macOS / Linux
+
 One-liner (downloads `install.sh` from GitHub and runs it — installs to `~/.local/share/taca-cli`, symlinks the `taca` command into `~/.local/bin`):
 
 ```bash
@@ -26,6 +28,40 @@ bash install.sh uninstall  # remove everything it installed
 
 Then follow the **Setup** section below to pull the model.
 
+### Windows (PowerShell)
+
+`taca-cli.ps1` in the repo root is the PowerShell twin of `install.sh` — same
+flow (fetch → venv → pip → PATH), Windows-native. Run the one-liner in
+**PowerShell** (`Win` key → type `powershell` → Enter):
+
+```powershell
+irm https://raw.githubusercontent.com/lwceofounder-hub/taca-cli/main/taca-cli.ps1 | iex
+```
+
+Or download first, then run (same switches as the bash installer):
+
+```powershell
+irm https://raw.githubusercontent.com/lwceofounder-hub/taca-cli/main/taca-cli.ps1 -OutFile taca-cli.ps1
+.\taca-cli.ps1            # first install / reinstall
+.\taca-cli.ps1 update     # re-fetch the latest code from GitHub
+.\taca-cli.ps1 uninstall  # remove everything it installed
+.\taca-cli.ps1 -Help      # usage
+```
+
+What it does on Windows: picks a Python ≥ 3.9 (`py` launcher, then `python`),
+builds `%LOCALAPPDATA%\taca-cli\.venv`, pip-installs the package (with the
+`constraints/py39.txt` pin on 3.9), writes `taca.cmd` + `taca.ps1` shims into
+`<install dir>\bin`, registers that dir on your **User PATH** (new terminals
+resolve `taca` in cmd, PowerShell and Windows Terminal) and wires the same dir
+into your PowerShell profile for the current shell. Requirements: Python
+**3.9+** and either `git` or `curl`/`tar` (all three ship with Windows 10+ /
+Git for Windows). If `irm … | iex` is blocked by execution policy, use the
+download-and-run variant above (`Get-ExecutionPolicy -Scope CurrentUser` →
+`RemoteSigned` also fixes it permanently).
+
+> `taca` works the same on Windows: `cd my-project; taca` in PowerShell or cmd.
+> Config still lives in `~/.taca/config.json`.
+
 ## Tools
 
 | Tool | What it does |
@@ -40,6 +76,7 @@ Then follow the **Setup** section below to pull the model.
 | `scan_errors` | run available toolchains (`ruff`/`mypy`, `tsc --noEmit`, `cargo check`, `go vet`, Python compile) and normalize diagnostics to `file:line:col: message` |
 | `run_shell` | run a shell command with its cwd jailed to the workspace; installed toolchains (e.g. `~/.dotnet*`) are auto-exposed, approval panels show a plain-English summary of what the command does plus the files it writes |
 | `web_search` / `fetch_url` | search (`ddgs`; or Tavily/Brave via `TAVILY_API_KEY` / `BRAVE_API_KEY`) and read a URL |
+| `install.ps1` (Windows installer) | `taca-cli.ps1` in the repo root — the PowerShell twin of `install.sh` (see Install) |
 
 All paths are jailed to the current workspace — traversal (`../`) and symlink escapes are rejected.
 
