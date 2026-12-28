@@ -640,19 +640,25 @@ def test_auto_compact_disabled(tmp_path):
     assert not any("Earlier work summary" in str(m.get("content") or "") for m in agent.messages)
 
 
-def test_queued_messages_run_in_task_chain(tmp_path):
+def test_queued_messages_join_the_live_context_NOT_a_second_task(tmp_path):
+    """Plain text typed while a task runs is absorbed into the running
+    task's context between turns (user rule 2026-12-28) — it is NOT a
+    disconnected second task and the chain does not run it again after."""
     from taca_cli import cli as cli_mod
 
     turns = [
         [FakeEvent(_delta(content="first done"))],
-        [FakeEvent(_delta(content="second done"))],
     ]
     agent = build_agent(tmp_path, turns)
     agent.queue_input("second task")
     exited = cli_mod.run_task_chain(agent, agent.config, "first task")
     assert not exited
-    assert len(agent.client.calls) == 2
-    assert agent.messages[-1]["content"] == "second done"
+    # ONE model call: the queued text rode inside it as context
+    assert len(agent.client.calls) == 1
+    wire = [str(m.get("content") or "") for m in agent.client.calls[0]["messages"]
+            if m.get("role") == "user"]
+    assert any("second task" in w for w in wire), wire
+    assert agent.messages[-1]["content"] == "first done"
 
 
 def test_queue_prompt_flag_frames_as_previous_task_addition(tmp_path):
@@ -701,6 +707,8 @@ def test_run_accepts_custom_combined_note_string(tmp_path):
 
 
 def test_chain_keeps_queue_when_paused(tmp_path):
+    """On a paused task, only still-queued slash commands stay in the queue —
+    plain text was already absorbed into the live context at a turn boundary."""
     from taca_cli import cli as cli_mod
 
     agent = build_agent(tmp_path, [[FakeEvent(_delta(content="x"))]])
@@ -710,12 +718,14 @@ def test_chain_keeps_queue_when_paused(tmp_path):
     agent.queue_input("/exit")
     exited = cli_mod.run_task_chain(agent, agent.config, "first task")
     assert not exited
-    # run() completed the single scripted turn, then the pause froze the chain
     assert agent.awaiting_continue is True
-    assert agent.pop_queued() == "/clear"  # untouched while paused
-    assert agent.pop_queued() == "next"
-    assert agent.pop_queued() == "/exit"
-    assert agent.pop_queued() is None
+    # 'next' was absorbed into the live context during the turn loop
+    live = [str(m.get("content") or "") for m in agent.messages
+            if m.get("role") == "user"]
+    assert any("typed this while the task was running" in w and "next" in w
+               for w in live), live
+    # slash commands were never executed — they stay queued in order
+    assert list(agent._queue) == ["/clear", "/exit"]
 
 
 def test_chain_stops_on_queued_exit(tmp_path):
@@ -727,22 +737,22 @@ def test_chain_stops_on_queued_exit(tmp_path):
 
 
 def test_queued_input_runs_combined_with_finished_task(tmp_path):
-    """A prompt typed while a task runs must be framed as an addition to the
-    SAME task (one combined context), not run as a disconnected next task."""
+    """A prompt typed while a task runs is framed as an addition to the SAME
+    task (one combined context) — the model reads it in the request that
+    follows, never as a disconnected next task."""
     from taca_cli import cli as cli_mod
 
     turns = [
-        [FakeEvent(_delta(content="first done"))],
         [FakeEvent(_delta(content="combined in"))],
     ]
     agent = build_agent(tmp_path, turns)
     agent.queue_input("also make the sidebar collapsible")
     exited = cli_mod.run_task_chain(agent, agent.config, "first task")
     assert not exited
-    assert len(agent.client.calls) == 2
-    wire = agent.client.calls[1]["messages"]
+    assert len(agent.client.calls) == 1
+    wire = agent.client.calls[0]["messages"]
     framed = [str(m.get("content") or "") for m in wire
-              if "(queued while the task above was running)" in str(m.get("content") or "")]
+              if "(the user typed this while the task was running)" in str(m.get("content") or "")]
     assert framed, "combined framing missing from the request"
     assert "sidebar collapsible" in framed[0]
     # the agent's own memories hold the VERBATIM ask, not the framing prose
@@ -751,13 +761,13 @@ def test_queued_input_runs_combined_with_finished_task(tmp_path):
 
 
 def test_combined_queue_stops_when_model_asks_back(tmp_path):
-    """When the combined addition is ambiguous and the model answers with a
-    short question-only reply instead of proceeding, the chain freezes: no
-    further queued item runs until the user answers in the prompt."""
+    """When the model answers with a short question-only reply instead of
+    proceeding, the chain freezes for anything still queued: further items
+    must not run until the user answers in the prompt. Everything plain was
+    absorbed into the context already."""
     from taca_cli import cli as cli_mod
 
     turns = [
-        [FakeEvent(_delta(content="base UI done"))],
         [FakeEvent(_delta(content="Dark or light theme? Continue as-is?"))],
     ]
     agent = build_agent(tmp_path, turns)
@@ -765,12 +775,14 @@ def test_combined_queue_stops_when_model_asks_back(tmp_path):
     agent.queue_input("and an unrelated queued follow-up")
     exited = cli_mod.run_task_chain(agent, agent.config, "build base UI")
     assert not exited
-    assert len(agent.client.calls) == 2
+    assert len(agent.client.calls) == 1
     assert agent.ended_with_question() is True
-    # only the item BEHIND the ask stays queued ("restyle…" was consumed)
-    assert agent.pop_queued() == "and an unrelated queued follow-up"
+    # both plain items were absorbed into the live context, queue drained
+    wire = [str(m.get("content") or "") for m in agent.client.calls[0]["messages"]
+            if m.get("role") == "user"]
+    assert any("restyle the whole UI" in w for w in wire)
+    assert any("unrelated queued follow-up" in w for w in wire)
     assert agent.pop_queued() is None
-
 
 def test_ended_with_question_false_for_prose_or_tool_turns(tmp_path):
     tool_call = _tc(0, call_id="c4", name="write_file",
@@ -1763,3 +1775,55 @@ def test_system_prompt_carries_answer_only_rule(tmp_path):
     prompt = system_prompt_for(str(tmp_path))
     assert "QUESTIONS ARE NOT TASKS" in prompt
     assert "ZERO tool calls" in prompt
+
+
+# -- queued-while-working joins the LIVE context (user rule 2026-12-28:
+# plain text typed while busy is not a queue — it is injected into the
+# running task's conversation between turns)
+
+def test_absorb_queued_adds_text_to_live_context(tmp_path):
+    (tmp_path / "note.txt").write_text("hello from note")
+    turns = [
+        [
+            FakeEvent(_delta(tool_calls=[
+                _tc(0, call_id="c1", name="read_file",
+                    arguments=json.dumps({"path": "note.txt"})),
+            ])),
+        ],
+        [FakeEvent(_delta(content="read it."))],
+    ]
+    agent = build_agent(tmp_path, turns)
+    agent.queue_input("have you pushed to git?")     # plain question
+    agent.queue_input("/command java -version")      # slash stays queued
+    agent.run("please read note.txt")
+
+    absorbed = [str(m.get("content") or "") for m in agent.messages[2:]
+                if m.get("role") == "user"
+                and "QUESTION about the current effort" in str(m.get("content") or "")]
+    assert absorbed, [m.get("content") for m in agent.messages[2:] if m.get("role") == "user"]
+    assert "have you pushed to git?" in absorbed[0]
+    # the slash item was NOT executed nor injected — it stayed in the queue
+    assert list(agent._queue) == ["/command java -version"]
+    # it rides user_prompts memory like any ask
+    assert "have you pushed to git?" in agent.user_prompts
+
+
+def test_absorb_queued_non_question_uses_combined_framing(tmp_path):
+    turns = [[FakeEvent(_delta(content="done."))]]
+    agent = build_agent(tmp_path, turns)
+    agent.queue_input("also update the README intro")
+    agent.run("small task")
+    absorbed = [str(m.get("content") or "") for m in agent.messages
+                if m.get("role") == "user"
+                and "part of the current effort" in str(m.get("content") or "")]
+    assert absorbed and "also update the README intro" in absorbed[0]
+
+
+def test_absorb_queued_keeps_insertion_order_of_slash_items(tmp_path):
+    turns = [[FakeEvent(_delta(content="done."))]]
+    agent = build_agent(tmp_path, turns)
+    agent.queue_input("/command a")
+    agent.queue_input("some plain text")
+    agent.queue_input("/command b")
+    agent.run("small task")
+    assert list(agent._queue) == ["/command a", "/command b"]

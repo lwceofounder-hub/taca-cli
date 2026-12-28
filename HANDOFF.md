@@ -731,3 +731,39 @@ taca-cli; the generic fixes that came out of the same session STAY:
        handler install. Suite 233 green (--forked), config checksum clean.
     CONFIRMED (2026-12-28, user's real Windows box): after e9946a0 the
     downloaded installer works — `taca` boots on native Windows.
+19. **Typed-while-working joins the live context (no queue) + completer
+    completes the command word only (2026-12-28, pushed)** — user rules:
+    "if it's not using /queue-prompt, the prompt should not be in queue but
+    directly added to the text conversation and context", and "when we use
+    slash command and press tab, only complete the command not the rest
+    placeholder text like <url>, [clear|poll]":
+    a) Agent._absorb_queued(): at EVERY turn boundary of the running task
+       the input queue is drained — plain text is appended into the live
+       conversation (question asks get _QUESTION_COMBINED_NOTE framing,
+       everything else _COMBINED_NOTE; wording made injection-accurate:
+       "(the user typed this while the task was running)") + user
+       constraint/prompt memories absorb it; slash items are requeued in
+       insertion order for the chain to execute after the task. On-screen
+       dim line `↳ N queued input(s) added to the running task's
+       context`. run_task_chain docstring updated; cli "queued — continues
+       the running task's context" status line for plain typing now reads
+       "(added to the running task's context on its next step)" (the
+       /queue-prompt line keeps the queue wording — that IS a queue).
+    b) SlashCompleter: inserts ONLY the bare command word (never the
+       placeholder sigils; trailing space kept when the command takes an
+       argument so /model <TAB> argument completion still fires); menu
+       display still shows the full signature.
+    Tests: test_absorb_queued_adds_text_to_live_context,
+    test_absorb_queued_non_question_uses_combined_framing,
+    test_absorb_queued_keeps_insertion_order_of_slash_items,
+    test_completer_inserts_only_the_command_word,
+    test_completer_arg_completion_still_works (+ monotonic-fresh cache fix:
+    "at: 0.0" only looks fresh under 20s of uptime — order-dependent
+    failure found in the full-suite run).
+    4 existing queue tests rewritten to the new contract:
+    test_queued_messages_join_the_live_context_NOT_a_second_task,
+    test_chain_keeps_queue_when_paused (only slash stays queued; plain text
+    already absorbed), test_queued_input_runs_combined_with_finished_task
+    (now lands in the FIRST request wire), test_combined_queue_stops_when_
+    model_asks_back (both plain items absorbed; question-only reply still
+    freezes the chain).

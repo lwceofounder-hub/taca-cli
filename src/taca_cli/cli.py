@@ -248,8 +248,14 @@ class SlashCompleter(Completer):
                     yield Completion(n, start_position=-len(prefix), display=n)
             return
         for cmd, desc in SLASH_COMMANDS.items():
-            if cmd.split()[0].startswith(text):
-                insert = cmd + " " if " " in cmd else cmd  # "/model " leaves room for the name
+            word = cmd.split()[0]
+            if word.startswith(text):
+                # complete ONLY the command word — never the placeholder
+                # sigil text (<url>, [clear|poll], …) with it (user rule
+                # 2026-12-28). A trailing space when the command takes an
+                # argument keeps argument completion (e.g. /model <TAB>)
+                # firing right after the insert.
+                insert = word + " " if " " in cmd else word
                 yield Completion(
                     insert,
                     start_position=-len(text),
@@ -518,14 +524,16 @@ def run_command_cmd(agent: Agent, command: str, console) -> None:
 
 def run_task_chain(agent: Agent, config: TacaConfig, text: str, console=None,
                    queued_prompt: bool = False) -> bool:
-    """Run a task, then everything queued behind it. True => tell caller to exit.
+    """Run a task, then everything still queued behind it. True => tell caller to exit.
 
-    Slash commands in the queue are executed inline; paused tasks (declined
-    actions) freeze the chain and leave the remaining queue untouched. A
-    queued prompt typed while its task ran runs COMBINED with that task —
-    one context, no disconnected follow-up — and when the model needs the
-    user to settle an ambiguity it stops to ask first (like Claude Code),
-    freezing the rest of the queue until the answer lands.
+    Slash commands typed while the task ran are executed inline after it;
+    paused tasks (declined actions) freeze the chain and leave the remaining
+    queue untouched. Plain text typed while the task ran is NOT queued to
+    run after — the agent absorbs it into the live context between turns
+    (user rule 2026-12-28), so what reaches this drain afterwards is mostly
+    slash commands. When the model needs the user to settle an ambiguity it
+    stops to ask first (like Claude Code), freezing the rest until the
+    answer lands.
 
     queued_prompt=True: the first item came from /queue-prompt while nothing
     was running — combine it with the previous task (the model re-thinks
@@ -848,7 +856,7 @@ def _repl(agent: Agent, config: TacaConfig, new_session: bool = False,
             agent.queue_input(user_input)
             sink_console.print(
                 f"[cyan]{SPKR_MARKER}[/cyan] {escape(user_input)} "
-                "[dim](queued — continues the running task's context)[/dim]"
+                "[dim](added to the running task's context on its next step)[/dim]"
             )
             return
         if user_input.startswith("/") and cmd not in WORKER_SLASH:

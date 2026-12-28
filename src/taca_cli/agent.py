@@ -730,7 +730,7 @@ class Agent:
     # -- public entry ---------------------------------------------------------
 
     _COMBINED_NOTE = (
-        "(queued while the task above was running) {text}\n\n"
+        "(the user typed this while the task was running) {text}\n\n"
         "The user typed this WHILE the task above was running: treat it as "
         "part of the current effort — one combined context with that task, "
         "not a separate new task. If it contradicts what has already been "
@@ -744,7 +744,7 @@ class Agent:
     # then edit_file + `git push` on its own). A question about the effort
     # is not part OF the effort: it must be framed as an answer-only ask.
     _QUESTION_COMBINED_NOTE = (
-        "(queued while the task above was running) {text}\n\n"
+        "(the user typed this while the task was running) {text}\n\n"
         "The user typed this WHILE the task above was running: it is a "
         "QUESTION about the current effort, not additional work. Answer it "
         "directly in one short reply from what the conversation already "
@@ -855,6 +855,7 @@ class Agent:
                         cancelled = True
                         break
                     self._enforce_budget()
+                    self._absorb_queued()  # typed-while-working joins the live context
                     pin_idx = self._append_ledger_pin()
                     try:
                         text, tool_calls = self._chat_stream()
@@ -2669,6 +2670,39 @@ class Agent:
                     return False
                 return not self._QUESTION_STOP_RE.search(content)
         return False
+
+    def _absorb_queued(self) -> None:
+        """Drain plain-text queued items INTO the live context between turns
+        (user rule 2026-12-28: input typed while working is not a queue — it
+        joins the running task directly, the model reads it on its next
+        turn). Slash commands stay queued; the chain executes them after the
+        task ends. Questions ride the question framing, everything else the
+        part-of-the-effort framing — same rules as combined tasks."""
+        requeued = []
+        absorbed = 0
+        while True:
+            try:
+                item = self._queue.popleft()
+            except IndexError:
+                break
+            if item.startswith("/"):
+                requeued.append(item)
+                continue
+            if _is_informational_question(item):
+                content = self._QUESTION_COMBINED_NOTE.format(text=item)
+            else:
+                content = self._COMBINED_NOTE.format(text=item)
+            self.messages.append({"role": "user", "content": content})
+            self._absorb_user_constraints(item)
+            self.user_prompts.append(item.strip()[:4000])
+            if len(self.user_prompts) > 20:
+                self.user_prompts.pop(0)
+            absorbed += 1
+        if requeued:
+            self._queue.extendleft(reversed(requeued))  # keep insertion order
+        if absorbed:
+            self.console.print(
+                f"[dim]↳ {absorbed} queued input(s) added to the running task's context[/dim]")
 
     def _ledger_pin(self) -> str | None:
         """A short reminder with the critical ledger state, appended to the

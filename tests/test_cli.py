@@ -10,10 +10,22 @@ from rich.console import Console
 
 from taca_cli.cli import (
     REPL_STYLE,
+    SlashCompleter,
     SlashFirstTokenLexer,
     run_command_cmd,
     scrub_leaked_sequences,
 )
+
+
+def _completions_for(text):
+    from prompt_toolkit.document import Document as _Doc
+    comp = SlashCompleter(agent_getter=lambda: None)
+    doc = _Doc(text, len(text))
+    got = list(comp.get_completions(doc, SimpleNamespace()))
+    # display is FormattedText — compare its plain string form
+    for c in got:
+        c._display_str = "".join(s for _, s in c.display)
+    return got
 
 
 def test_slash_token_orange_rest_plain():
@@ -322,3 +334,37 @@ def test_prompt_stack_push_and_nav(tmp_path):
     buf.text = "unchanged"
     cl.prompt_stack_nav(buf, "up", nav)
     assert buf.text == "unchanged"
+
+
+# -- slash completer: complete ONLY the command word (user 2026-12-28:
+# no placeholder text like <url>, [clear|poll] inserted with the TAB)
+
+def test_completer_inserts_only_the_command_word():
+    for typed, insert, display in [
+        ("/base", "/base-url ", "/base-url <url>"),
+        ("/mod", "/model ", "/model <name>"),
+        ("/cle", "/clear", "/clear"),
+        ("/in", "/init", "/init"),
+    ]:
+        got = _completions_for(typed)
+        assert got, typed
+        matching = [c for c in got if c._display_str == display]
+        assert matching, f"{typed}: {[c._display_str for c in got]}"
+        c = matching[0]
+        assert "<" not in c.text and "[" not in c.text  # no placeholder sigils
+        assert c.text == insert
+
+
+def test_completer_arg_completion_still_works():
+    # '/model ' (trailing space) still offers server model names
+    import time as _time
+    from types import SimpleNamespace as _NS
+    comp = SlashCompleter(agent_getter=lambda: None)
+    comp._models = {"names": ["glm-5.3-flash"], "at": _time.monotonic()}  # fresh cache
+    doc = _SimpleDoc()
+    got = list(comp.get_completions(doc, _NS()))
+    assert any(c.text == "glm-5.3-flash" for c in got), got
+
+
+class _SimpleDoc:
+    text_before_cursor = "/model "
