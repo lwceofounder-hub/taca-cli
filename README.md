@@ -57,6 +57,11 @@ curl -fsSL https://raw.githubusercontent.com/lwceofounder-hub/taca-cli/main/taca
 powershell -ExecutionPolicy Bypass -File taca-cli.ps1
 ```
 
+From cmd.exe you can also run `taca-cli.cmd` (same folder) — it downloads the
+PowerShell installer itself (curl, with an `Invoke-WebRequest` fallback) and
+runs it with `-ExecutionPolicy Bypass`, so no PowerShell knowledge is needed:
+`taca-cli.cmd`, `taca-cli.cmd update`, `taca-cli.cmd uninstall`, `taca-cli.cmd help`.
+
 What it does on Windows: picks a Python ≥ 3.9 (`py` launcher, then `python`),
 builds `%LOCALAPPDATA%\taca-cli\.venv`, pip-installs the package (with the
 `constraints/py39.txt` pin on 3.9), writes `taca.cmd` + `taca.ps1` shims into
