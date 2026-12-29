@@ -1843,7 +1843,10 @@ def _do_uninstall(console) -> bool:
             inside = _find_install_dir(_os.readlink(str(link)).replace("bin/taca", "bin/python"))
         except OSError:
             inside = None
-        if inside == install_dir:
+        # compare resolved: the link string and sys.executable can sit under
+        # differently-realized paths (macOS /tmp -> /private/tmp) for the SAME
+        # directory - string equality would keep the symlink alive
+        if inside is not None and inside.resolve() == install_dir.resolve():
             links.append(link)
     for rc in _remove_taca_path_block():
         console.print(f"[green]Removed the taca PATH block from {rc}[/green]")
@@ -1879,7 +1882,11 @@ def _uninstall_taca(console, argument: str) -> bool:
             _shutil.rmtree(home, ignore_errors=True)
             console.print("[green]Removed ~/.taca (config, sessions, logs).[/green]")
     else:
-        console.print(f"[dim]Kept {home} (config & saved sessions) — "
+        # ASCII only in these two prints: they are emitted AFTER the venv was
+        # deleted, and rich lazily imports its vendored unicode tables from
+        # the now-missing site-packages on the first wide glyph (em-dash is
+        # enough) - a crash printed after a successful uninstall.
+        console.print(f"[dim]Kept {home} (config & saved sessions) - "
                       "delete manually if wanted, or /uninstall confirm all.[/dim]")
     console.print("[green]taca-cli uninstalled. Goodbye.[/green]")
     # our own venv is gone — leave the running process cleanly
