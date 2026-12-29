@@ -1791,14 +1791,21 @@ def _remove_taca_path_block() -> list:
 
 def _find_install_dir(exe_path) -> Path | None:
     """The taca install directory, from the running python: the venv root's
-    parent (…/<install>/.venv/bin/python). None when not a venv install."""
-    exe = Path(exe_path).resolve()
-    for parent in exe.parents:
-        if parent.name == ".venv":
-            return parent.parent
-        # stop before walking into site-packages of a foreign prefix
-        if parent.name == "site-packages":
-            break
+    parent (…/<install>/.venv/bin/python). None when not a venv install.
+
+    NEVER .resolve() the executable: on macOS the venv python is a symlink
+    into Python3.framework, and resolving it dissolves the .venv directory
+    that marks the install root — /uninstall then always reported "running
+    outside a .venv" even for a healthy install. Match on the raw path
+    first, and only fall back to the resolved one."""
+    exe = Path(exe_path)
+    for candidate in (exe.absolute(), exe.resolve()):
+        for parent in candidate.parents:
+            if parent.name == ".venv":
+                return parent.parent
+            # stop before walking into site-packages of a foreign prefix
+            if parent.name == "site-packages":
+                break
     return None
 
 

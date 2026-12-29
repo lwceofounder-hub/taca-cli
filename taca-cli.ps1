@@ -140,6 +140,10 @@ function Fetch-Source([string]$Dest) {
         if ($LASTEXITCODE -ne 0) {
             Die "git clone failed - check your internet connection and that '$Ref' exists on github.com/$Repo"
         }
+        # TACA says: the installed app dir must NOT be a git repository - the
+        # runtime's /uninstall refuses to delete anything holding .git (it
+        # guards dev checkouts), so drop the clone metadata; update re-fetches
+        Remove-Item -Force -Recurse "$Dest\.git" -ErrorAction SilentlyContinue
     }
     else {
         if (-not (Test-Cmd tar.exe)) {

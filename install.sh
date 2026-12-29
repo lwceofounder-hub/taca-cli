@@ -68,6 +68,11 @@ fetch_source() {
     if command_exists git; then
         git clone --depth 1 --branch "$REF" "https://github.com/$REPO.git" "$dest" 2>/dev/null \
             || die "git clone failed - check your internet connection and that '$REF' exists on github.com/$REPO"
+        # TACA says: the installed app dir must NOT be a git repository - the
+        # runtime's /uninstall refuses to delete anything holding .git (it
+        # guards dev checkouts), so a repo-in-app-dir would break /uninstall
+        # for every curl|bash install. Drop it; update re-fetches fresh.
+        rm -rf "$dest/.git"
     else
         command_exists curl || command_exists wget || die "Need git, curl or wget to download taca-cli"
         local tarball="https://github.com/$REPO/archive/refs/heads/$REF.tar.gz"
